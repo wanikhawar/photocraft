@@ -9,10 +9,11 @@
 //! [`MAX_IN_FLIGHT`] requests are out at once, and at most as many staging buffers are held,
 //! idle ones kept for reuse included (each at most 4 MiB, 32 MiB together), so a stroke's
 //! read-back memory stays bounded. The end of a stroke asks for all it has left with
-//! [`MaskReadback::request_all`], which goes past both counts: each of its requests holds a
-//! buffer until it is returned, so the memory then grows with the tiles asked for, and no idle
-//! buffer is kept while more than [`MAX_IN_FLIGHT`] are held. The handle is shared (`Clone`):
-//! one thread may request while another polls, but only one thread polls at a time.
+//! [`MaskReadback::request_all`], which goes past both counts: each of its requests with a tile
+//! to copy holds a buffer until it is returned, so the memory then grows with the tiles asked
+//! for, and no idle buffer is kept while more than [`MAX_IN_FLIGHT`] are held. The handle is
+//! shared (`Clone`): one thread may request while another polls, but only one thread polls at a
+//! time.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -74,6 +75,11 @@ impl State {
     }
 }
 
+/// A layer without an external mask has nothing to read back: its tiles would read as zeros.
+fn require_external_mask(comp: &Compositor, layer: LayerId) -> Result<(), Unsupported> {
+    if comp.has_external_mask(layer) { Ok(()) } else { Err(Unsupported("the layer has no external mask to read back".into())) }
+}
+
 /// A shared queue of coverage-tile read-backs.
 #[derive(Clone, Default)]
 pub struct MaskReadback {
@@ -129,7 +135,9 @@ impl MaskReadback {
     /// [`request`](Self::request) for every key, whatever is in flight: the end of a stroke needs
     /// all its tiles and has nothing else to wait on. Requests beyond [`MAX_IN_FLIGHT`] are made
     /// for it (at most [`MAX_TILES_PER_BUFFER`] tiles each, in a buffer rounded up to a power of
-    /// two of at least 16 tiles), so the memory this takes is bounded by the tiles asked for.
+    /// two of at least 16 tiles), so the memory this takes grows with the tiles asked for; once
+    /// they are returned, [`MAX_IN_FLIGHT`] buffers at most are kept. A layer without an
+    /// external mask is an error, even with no keys.
     pub fn request_all(
         &self,
         comp: &Compositor,
@@ -139,6 +147,7 @@ impl MaskReadback {
         keys: &[(i32, i32)],
         tag: u64,
     ) -> Result<(), Unsupported> {
+        require_external_mask(comp, layer)?;
         for chunk in keys.chunks(MAX_TILES_PER_BUFFER) {
             self.request_limited((comp, device, queue), layer, chunk, tag, false)?;
         }
@@ -154,9 +163,7 @@ impl MaskReadback {
         capped: bool,
     ) -> Result<usize, Unsupported> {
         let (comp, device, queue) = gpu;
-        if !comp.has_external_mask(layer) {
-            return Err(Unsupported("the layer has no external mask to read back".into()));
-        }
+        require_external_mask(comp, layer)?;
         let mut state = self.state();
         let take = keys.len().min(MAX_TILES_PER_BUFFER);
         if take == 0 || (capped && state.in_flight() >= MAX_IN_FLIGHT) {

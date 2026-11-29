@@ -250,7 +250,7 @@ impl GpuUi {
                 Ok(())
             }
             Err(e) => {
-                // Unknown which tiles are under a half-made tail: the stroke stops here.
+                // The stroke stops here, so no read-back follows to see what the mask holds.
                 self.tail_tiles.clear();
                 Err(e)
             }

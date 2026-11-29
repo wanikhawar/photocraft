@@ -444,15 +444,21 @@ fn request_all_goes_past_the_in_flight_cap() {
     let (doc, layer) = document(1.0);
     g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
     stamp(&mut g, layer, &gpu_dabs);
+    // A texture behind every tile, so that every buffer is a full one.
+    stamp(&mut g, layer, &every_cell());
     let tiles: Vec<(i32, i32)> = (0..(W + 63) / 64).flat_map(|x| (0..(H + 63) / 64).map(move |y| (x, y))).collect();
     // More keys than the capped request would take at once: each of MAX_IN_FLIGHT + 2 buffers full.
     let keys: Vec<(i32, i32)> = tiles.iter().copied().cycle().take(photocraft_gpu::MAX_TILES_PER_BUFFER * (photocraft_gpu::MAX_IN_FLIGHT + 2)).collect();
     let readback = MaskReadback::new();
     readback.request_all(&g.comp, &g.device, &g.queue, layer, &keys, 9).expect("a layer with an external mask");
     assert!(readback.in_flight() > photocraft_gpu::MAX_IN_FLIGHT, "every buffer is out at once: {}", readback.in_flight());
+    let bound = (MAX_IN_FLIGHT * MAX_TILES_PER_BUFFER) as u64 * 64 * 256;
+    assert!(readback.staging_bytes() > bound, "past what the capped request holds: {} bytes", readback.staging_bytes());
     let mut back = Vec::new();
+    let deadline = Instant::now() + WAIT;
     for _ in 0..100 {
-        back.extend(readback.poll(&g.device, Some(WAIT)));
+        let Some(left) = time_left(deadline) else { break };
+        back.extend(readback.poll(&g.device, Some(left)));
         if readback.in_flight() == 0 {
             break;
         }
@@ -460,6 +466,7 @@ fn request_all_goes_past_the_in_flight_cap() {
     assert_eq!(back.len(), keys.len(), "every tile came back");
     assert!(back.iter().all(|(_, values, tag)| *tag == 9 && values.len() == 64 * 64));
     assert_eq!(readback.in_flight(), 0);
+    assert!(readback.staging_bytes() <= bound, "the buffers past the cap are freed: {} bytes held", readback.staging_bytes());
     g.comp.clear_external_mask(layer);
 }
 
@@ -554,6 +561,60 @@ fn a_tail_past_the_canvas_is_stamped_and_taken_back() {
     assert!(restored[0].1.iter().all(|v| *v == 0.0), "and taken back");
 }
 
+/// Stamp `dabs` as the tail in one call, submitting only what succeeds, as the canvas does.
+fn try_tail(g: &mut Gpu, layer: LayerId, dabs: &[GpuDab]) -> Result<usize, Unsupported> {
+    let mut encoder = g.device.create_command_encoder(&Default::default());
+    let saved = g.comp.stamp_tail(&g.device, &g.queue, &mut encoder, layer, dabs)?;
+    g.queue.submit([encoder.finish()]);
+    Ok(saved)
+}
+
+/// The backup of a tail counts against the resident budget when it is made, even for a tail that
+/// adds no cell, and not again while it is large enough.
+#[test]
+fn a_tail_backup_past_the_budget_is_refused() {
+    let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut g) = gpu() else { return };
+    let (doc, layer) = document(1.0);
+    g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
+    stamp(&mut g, layer, &[dab_at(100.0, 100.0, 10.0)]);
+    let before = mask_of(&g, layer);
+    // Room for the cell the settled stamp made and nothing else.
+    g.comp.set_resident_budget(g.comp.resident_bytes());
+    let tail = [dab_at(120.0, 120.0, 10.0)];
+    let refused = try_tail(&mut g, layer, &tail);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(mask_of(&g, layer) == before);
+    g.comp.set_resident_budget(u64::MAX);
+    assert!(try_tail(&mut g, layer, &tail).is_ok());
+    g.comp.set_resident_budget(g.comp.resident_bytes());
+    let again = try_tail(&mut g, layer, &tail);
+    assert!(again.is_ok(), "the backup it has is large enough: {again:?}");
+}
+
+/// A tail that can't be stamped leaves the one before it to be taken back.
+#[test]
+fn a_failed_tail_leaves_the_previous_one_restorable() {
+    let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut g) = gpu() else { return };
+    let (doc, layer) = document(1.0);
+    g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
+    stamp(&mut g, layer, &[dab_at(100.0, 100.0, 10.0)]);
+    let settled = mask_of(&g, layer);
+    try_tail(&mut g, layer, &[dab_at(120.0, 120.0, 10.0)]).expect("stamping a tail");
+    let shown = mask_of(&g, layer);
+    assert!(shown != settled, "the tail is in the mask");
+    // The next tail reaches a cell not made yet, whose allocation fails.
+    g.comp.fail_layer_allocs(1);
+    let refused = try_tail(&mut g, layer, &[dab_at(356.0, 100.0, 10.0)]);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(mask_of(&g, layer) == shown);
+    let mut encoder = g.device.create_command_encoder(&Default::default());
+    g.comp.restore_tail(&mut encoder, layer);
+    g.queue.submit([encoder.finish()]);
+    assert!(mask_of(&g, layer) == settled, "the earlier tail is taken back");
+}
+
 /// A tile no texture holds takes its place in the queue: the tiles come back in the order they
 /// were asked for.
 #[test]
@@ -642,9 +703,11 @@ fn a_read_back_of_a_layer_without_an_external_mask_is_refused() {
     let (mut doc, layer) = document(1.0);
     g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
     stamp(&mut g, layer, &[dab_at(100.0, 100.0, 10.0)]);
-    g.comp.clear_external_mask(layer);
     let readback = MaskReadback::new();
+    assert_eq!(readback.request_all(&g.comp, &g.device, &g.queue, layer, &[], 1), Ok(()));
+    g.comp.clear_external_mask(layer);
     assert!(readback.request(&g.comp, &g.device, &g.queue, layer, &[(1, 1)], 1).is_err());
+    assert!(readback.request_all(&g.comp, &g.device, &g.queue, layer, &[], 1).is_err());
     doc.layer_mut(layer).and_then(|l| l.mask.as_mut()).expect("a mask").surface.fill_rect(Rect::new(0, 0, W, H), &[1.0]);
     photocraft_gpu::render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).expect("renders");
     assert!(g.comp.external_mask_cells(layer).is_empty());

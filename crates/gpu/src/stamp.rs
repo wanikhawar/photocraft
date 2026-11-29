@@ -158,7 +158,24 @@ struct CellPlan {
 struct PreparedCells {
     /// [`External::area`] once they are.
     area: Rect,
+    /// The bytes they add to the resident pages.
+    incoming: u64,
     cells: Vec<(CellPlan, Resident)>,
+}
+
+/// One stamp with everything it needs allocated: nothing of the mask has changed yet.
+struct PreparedStamp {
+    cells: PreparedCells,
+    passes: DabPasses,
+}
+
+/// What the passes of one stamp draw.
+struct DabPasses {
+    pipeline: wgpu::RenderPipeline,
+    instances: wgpu::Buffer,
+    uniforms: wgpu::BindGroup,
+    /// Per cell, in uniform order: its bytes of `instances` and the dabs they hold.
+    draws: Vec<(Cell, std::ops::Range<u64>, u32)>,
 }
 
 /// The page cells `r` overlaps.
@@ -361,12 +378,7 @@ impl Compositor {
         let incoming =
             plans.iter().map(|p| mask_bytes(p.desired, ext.kind).saturating_sub(p.old.map_or(0, |o| mask_bytes(o, ext.kind)))).fold(0u64, u64::saturating_add);
         if incoming > 0 {
-            // No render is running, so the pages the last one used are free to evict too.
-            self.stamp += 1;
-            self.evict_residents(self.resident_budget, incoming, None);
-            if self.resident_bytes().saturating_add(incoming) > self.resident_budget {
-                return Err(over_budget());
-            }
+            self.make_resident_room(incoming)?;
         }
         let mut cells = Vec::with_capacity(plans.len());
         for plan in plans {
@@ -381,7 +393,19 @@ impl Compositor {
             let cell = external_cell(texture, ext, plan.desired);
             cells.push((plan, cell));
         }
-        Ok(PreparedCells { area, cells })
+        Ok(PreparedCells { area, incoming, cells })
+    }
+
+    /// Evict ordinary pages until `bytes` more fit the resident budget; [`Unsupported`] when
+    /// they can't.
+    fn make_resident_room(&mut self, bytes: u64) -> Result<(), Unsupported> {
+        // No render is running, so the pages the last one used are free to evict too.
+        self.stamp += 1;
+        self.evict_residents(self.resident_budget, bytes, None);
+        if self.resident_bytes().saturating_add(bytes) > self.resident_budget {
+            return Err(over_budget());
+        }
+        Ok(())
     }
 
     /// Put the prepared cells in `layer`'s mask, recording the copy of what a grown cell held
@@ -416,13 +440,15 @@ impl Compositor {
     }
 
     /// Stamp a smoothing tail, `dabs`, on top of what `layer`'s external mask holds, as a preview
-    /// that [`restore_tail`](Self::restore_tail) takes back. The previous tail is restored first;
-    /// then every 64-px tile the new dabs reach is saved (a texture copy, into an atlas that grows
-    /// as needed) and the dabs stamped ([`stamp_dabs`](Self::stamp_dabs)). The mask outside the
-    /// tail's tiles is not touched, so what a tail costs follows its size. Everything is recorded
-    /// into `encoder`, in this order; copies are bit copies, so restoring gives the mask exactly as
-    /// it was. Returns the number of tiles saved. A tail whose cells or backup don't fit the
-    /// resident budget, or can't be allocated, is [`Unsupported`] and stamps nothing.
+    /// that [`restore_tail`](Self::restore_tail) takes back, in place of the previous tail. Every
+    /// 64-px tile the new dabs reach is saved (a texture copy, into an atlas that grows as
+    /// needed). The mask outside the tails' tiles is not touched, so what a tail costs follows its
+    /// size. Everything is recorded into `encoder`, in this order: the previous tail's restore,
+    /// the copies into grown cells, the backup, the stamps; copies are bit copies, so restoring
+    /// gives the mask exactly as it was. Returns the number of tiles saved. A tail whose cells,
+    /// buffers or backup don't fit the resident budget, or can't be allocated, is
+    /// [`Unsupported`]: nothing is recorded, and the previous tail can still be taken back. A new
+    /// backup has to fit the budget along with the one it replaces.
     pub fn stamp_tail(
         &mut self,
         device: &wgpu::Device,
@@ -431,60 +457,43 @@ impl Compositor {
         layer: LayerId,
         dabs: &[GpuDab],
     ) -> Result<usize, Unsupported> {
-        self.restore_tail(encoder, layer);
         let Some(ext) = self.external.get(&layer).copied() else {
             return Err(Unsupported("the layer has no external mask (begin_external_mask)".into()));
         };
-        let rects: Vec<Rect> = dabs.iter().map(|d| d.rect).collect();
-        if rects.iter().all(Rect::is_empty) {
+        if dabs.iter().all(|d| d.rect.is_empty()) {
+            self.restore_tail(encoder, layer);
             return Ok(0);
         }
-        // The cells are made (or grown) before their tiles are saved, so that a tile nothing was
-        // stamped into is saved as the zeros it is. The mask changes only once the backup is
-        // there too.
-        let prepared = self.prepare_cells(device, layer, &ext, &rects)?;
+        // Everything that can fail comes first, so that an error leaves the mask and the tail
+        // shown over it as they were.
+        let PreparedStamp { cells, passes } = self.prepare_stamp(device, queue, layer, &ext, dabs)?;
+        // Listed once their cells fit.
         let (page, tile) = (self.page as i32, TILE);
         let mut tiles = BTreeSet::new();
-        for r in rects.iter().filter(|r| !r.is_empty()) {
+        for r in dabs.iter().map(|d| d.rect).filter(|r| !r.is_empty()) {
             for ty in r.y0.div_euclid(tile)..=(r.y1 - 1).div_euclid(tile) {
                 for tx in r.x0.div_euclid(tile)..=(r.x1 - 1).div_euclid(tile) {
                     tiles.insert((tx, ty));
                 }
             }
         }
-        let slots = tiles.len() as u32;
-        let have = self.tails.get(&layer).and_then(|t| t.atlas.as_ref()).map_or(0, |(_, n)| *n);
-        if have < slots {
-            // Nothing is saved at this point (restored above): a bigger atlas starts empty.
-            let rows = slots.div_ceil(TAIL_COLS).next_power_of_two();
-            let (w, h) = (TAIL_COLS * tile as u32, rows * tile as u32);
-            if h > device.limits().max_texture_dimension_2d {
-                return Err(Unsupported(format!("the smoothing tail reaches {slots} tiles: more than the backup texture holds")));
-            }
-            let (texture, error) = first_error(device, || {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("pc_tail_backup"),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: ext.kind.format(),
-                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                })
-            });
-            if let Some(e) = error {
-                return Err(Unsupported(format!("couldn't allocate the smoothing tail's backup: {e}")));
-            }
-            self.tails.insert(layer, TailSave { atlas: Some((texture, rows * TAIL_COLS)), saved: Vec::new() });
+        let atlas = self.prepare_tail_atlas(device, layer, ext.kind, tiles.len(), cells.incoming)?;
+        // Nothing can fail from here on. The previous tail goes back into the cells as they are,
+        // from the atlas it is in, before either is replaced.
+        self.restore_tail(encoder, layer);
+        if let Some(atlas) = atlas {
+            self.tails.insert(layer, TailSave { atlas: Some(atlas), saved: Vec::new() });
         }
-        self.commit_cells(encoder, layer, prepared);
+        // The cells are made (or grown) before their tiles are saved, so that a tile nothing was
+        // stamped into is saved as the zeros it is.
+        self.commit_cells(encoder, layer, cells);
         let mut saved = Vec::with_capacity(tiles.len());
         for (slot, (tx, ty)) in tiles.into_iter().enumerate() {
             let (x, y) = (tx * tile, ty * tile);
             let cell = (x.div_euclid(page), y.div_euclid(page));
             saved.push(SavedTile { cell, x, y, slot: slot as u32 });
         }
+        let count = saved.len();
         if let Some(save) = self.tails.get_mut(&layer) {
             for t in &saved {
                 let (Some(resident), Some((texture, _))) = (self.residents.get(&(layer, Role::Mask, t.cell)), save.atlas.as_ref()) else { continue };
@@ -506,9 +515,49 @@ impl Compositor {
             }
             save.saved = saved;
         }
-        let count = self.tails.get(&layer).map_or(0, |t| t.saved.len());
-        self.stamp_dabs(device, queue, encoder, layer, dabs)?;
+        self.record_dabs(encoder, layer, &passes, &mut StampStats::default());
         Ok(count)
+    }
+
+    /// A backup atlas of at least `slots` tiles for `layer`'s tail, with the number it holds;
+    /// `None` when the one the layer has is large enough. A new one has to fit the resident budget
+    /// along with the one it replaces (held until then) and the `incoming` bytes of the tail's
+    /// cells.
+    fn prepare_tail_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        layer: LayerId,
+        kind: TexKind,
+        slots: usize,
+        incoming: u64,
+    ) -> Result<Option<(wgpu::Texture, u32)>, Unsupported> {
+        let held = self.tails.get(&layer).and_then(|t| t.atlas.as_ref()).map_or(0, |(_, n)| *n);
+        if held as usize >= slots {
+            return Ok(None);
+        }
+        let tile = TILE as u32;
+        let too_large = || Unsupported(format!("the smoothing tail reaches {slots} tiles: more than the backup texture holds"));
+        let rows = u32::try_from(slots).ok().and_then(|n| n.div_ceil(TAIL_COLS).checked_next_power_of_two()).ok_or_else(too_large)?;
+        let h = rows.checked_mul(tile).filter(|h| *h <= device.limits().max_texture_dimension_2d).ok_or_else(too_large)?;
+        let holds = rows * TAIL_COLS;
+        let bytes = |tiles: u32| u64::from(tiles) * u64::from(tile * tile) * kind.bytes_per_pixel() as u64;
+        self.make_resident_room(bytes(holds).saturating_add(bytes(held)).saturating_add(incoming))?;
+        let (texture, error) = first_error(device, || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pc_tail_backup"),
+                size: wgpu::Extent3d { width: TAIL_COLS * tile, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: kind.format(),
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+        if let Some(e) = error {
+            return Err(Unsupported(format!("couldn't allocate the smoothing tail's backup: {e}")));
+        }
+        Ok(Some((texture, holds)))
     }
 
     /// Take back the tail [`stamp_tail`](Self::stamp_tail) stamped: its tiles get the values they
@@ -554,16 +603,33 @@ impl Compositor {
         let Some(ext) = self.external.get(&layer).copied() else {
             return Err(Unsupported("the layer has no external mask (begin_external_mask)".into()));
         };
-        let rects: Vec<Rect> = dabs.iter().map(|d| d.rect).collect();
         let mut stats = StampStats::default();
-        if rects.iter().all(Rect::is_empty) {
+        if dabs.iter().all(|d| d.rect.is_empty()) {
             return Ok(stats);
         }
-        let format = ext.kind.format();
+        let PreparedStamp { cells, passes } = self.prepare_stamp(device, queue, layer, &ext, dabs)?;
+        // Nothing can fail from here on.
+        stats.cells_created = self.commit_cells(encoder, layer, cells);
+        self.record_dabs(encoder, layer, &passes, &mut stats);
+        Ok(stats)
+    }
+
+    /// Everything stamping `dabs` can fail at: the pipeline, the cells they need and the dab
+    /// buffers, filled. Nothing of the mask changes; [`Self::commit_cells`] and then
+    /// [`Self::record_dabs`] record the stamp.
+    fn prepare_stamp(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer: LayerId,
+        ext: &External,
+        dabs: &[GpuDab],
+    ) -> Result<PreparedStamp, Unsupported> {
+        let rects: Vec<Rect> = dabs.iter().map(|d| d.rect).collect();
         let stamper = self.stamper.get_or_insert_with(|| Stamper::new(device));
-        let pipeline = stamper.pipeline(device, format)?;
+        let pipeline = stamper.pipeline(device, ext.kind.format())?;
         let bgl = stamper.bgl.clone();
-        let prepared = self.prepare_cells(device, layer, &ext, &rects)?;
+        let prepared = self.prepare_cells(device, layer, ext, &rects)?;
         // Per cell, the dabs that reach it in stroke order (listed once their cells fit).
         let mut by_cell: BTreeMap<Cell, Vec<usize>> = BTreeMap::new();
         for (i, r) in rects.iter().enumerate() {
@@ -617,9 +683,12 @@ impl Compositor {
         }
         queue.write_buffer(&vbuf, 0, &instances.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
         queue.write_buffer(&ubuf, 0, &uniforms);
-        // Nothing can fail from here on.
-        stats.cells_created = self.commit_cells(encoder, layer, prepared);
-        for (n, (cell, range, count)) in draws.iter().enumerate() {
+        Ok(PreparedStamp { cells: prepared, passes: DabPasses { pipeline, instances: vbuf, uniforms: group, draws } })
+    }
+
+    /// Record the passes of a prepared stamp into the mask's cells, which are committed.
+    fn record_dabs(&self, encoder: &mut wgpu::CommandEncoder, layer: LayerId, passes: &DabPasses, stats: &mut StampStats) {
+        for (n, (cell, range, count)) in passes.draws.iter().enumerate() {
             let Some(resident) = self.residents.get(&(layer, Role::Mask, *cell)) else { continue };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pc_stamp_pass"),
@@ -634,14 +703,13 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[(n as u64 * STRIDE) as u32]);
-            pass.set_vertex_buffer(0, vbuf.slice(range.clone()));
+            pass.set_pipeline(&passes.pipeline);
+            pass.set_bind_group(0, &passes.uniforms, &[(n as u64 * STRIDE) as u32]);
+            pass.set_vertex_buffer(0, passes.instances.slice(range.clone()));
             pass.draw(0..4, 0..*count);
             stats.passes += 1;
             stats.quads += *count as usize;
         }
-        Ok(stats)
     }
 }
 
