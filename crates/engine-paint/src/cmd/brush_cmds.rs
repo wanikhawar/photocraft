@@ -954,9 +954,13 @@ impl LiveStroke {
     }
 
     /// The dabs `pts` make, as the GPU's stamper takes them ([`begin_gpu`](Self::begin_gpu)).
+    /// Refused once [`finish_dabs`](Self::finish_dabs) has run.
     pub fn push_dabs(&mut self, pts: &[StrokePoint]) -> Result<Vec<photocraft_paint::TipGeometry>> {
         if !self.gpu {
             return Err(EngineError::Other("the stroke's coverage is not the GPU's".into()));
+        }
+        if self.gpu_finished {
+            return Err(EngineError::Other("the GPU stroke has ended (finish_dabs): it takes no more points".into()));
         }
         check_coords(pts, &self.cmd)?;
         self.points.extend_from_slice(pts);

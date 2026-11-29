@@ -90,6 +90,9 @@ fn a_gpu_stroke_cannot_commit_before_its_last_dabs() {
     assert!(early.into_commit().is_err(), "the last dabs were not made");
     let (mut gpu, _) = LiveStroke::begin_gpu(&s, "paint.stroke", &p).unwrap();
     gpu.finish_dabs();
+    let points_before = gpu.points.len();
+    assert!(gpu.push_dabs(&points(&PTS[1..2])).is_err(), "an ended stroke takes no more points");
+    assert_eq!(gpu.points.len(), points_before);
     let (keys, e) = gpu.unfed_keys();
     for k in keys {
         gpu.feed_coverage(k, &vec![0.0; 64 * 64], e);
