@@ -1,0 +1,28 @@
+name: Advanced Blending Metal parity (fork scratch)
+
+on:
+  push:
+    branches: [ci/advanced-blending-metal-20261129]
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      WGPU_BACKEND: metal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8adfd212b518f074e207acadea98c0a6d5d8cc8f
+          persist-credentials: false
+      - name: Verify the tested revision
+        run: test "$(git rev-parse HEAD)" = 8adfd212b518f074e207acadea98c0a6d5d8cc8f
+      - name: Run HDR clipping parity on Metal
+        shell: bash
+        run: |
+          cargo test --locked -p photocraft-gpu --features metal --test it individually_clipped_hdr -- --nocapture 2>&1 | tee metal-parity.log
+          grep -F 'GPU parity backend: Metal' metal-parity.log
+          grep -F 'test result: ok. 2 passed' metal-parity.log
