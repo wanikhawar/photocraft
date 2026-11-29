@@ -1,0 +1,87 @@
+name: Linux release candidate
+
+on:
+  push:
+    branches: [rc/gpu-brush-blending-1]
+
+permissions:
+  contents: read
+
+jobs:
+  git-sources:
+    uses: storytold/craft-common-actions/.github/workflows/git-sources.yml@main
+
+  linux:
+    needs: git-sources
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      PHOTOCRAFT_VERSION: 0.23.1-rc.1
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record build provenance
+        run: |
+          head_sha="$(git rev-parse HEAD)"
+          test "$head_sha" = "$GITHUB_SHA"
+          {
+            printf 'PHOTOCRAFT_BUILD_SHA=%s\n' "$head_sha"
+            printf 'PHOTOCRAFT_BUILD_DATE=%s\n' "$(date -u +%F)"
+          } >> "$GITHUB_ENV"
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - uses: storytold/craft-common-actions/actions/install-linux-deps@main
+        with:
+          deb-arch: amd64
+          nfpm-version: "2.47.0"
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Apply RC version
+        run: cargo xtask version set "$PHOTOCRAFT_VERSION"
+      - name: Build AppImage
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: packaging/linux/package.sh --formats appimage
+      - name: Verify AppImage version and commit
+        env:
+          PHOTOCRAFT_NO_DESKTOP_INTEGRATION: "1"
+        run: |
+          appimage="$GITHUB_WORKSPACE/dist/release/photocraft-$PHOTOCRAFT_VERSION-linux-x86_64.AppImage"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export PHOTOCRAFT_CONFIG_DIR="$scratch/config"
+          chmod +x "$appimage"
+          if ! actual="$("$appimage" --version)"; then
+            actual="$(APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version)"
+          fi
+          expected="photocraft $PHOTOCRAFT_VERSION (${PHOTOCRAFT_BUILD_SHA:0:9}, $PHOTOCRAFT_BUILD_DATE)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'Expected %s\nReceived %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rc-linux-x86_64
+          path: dist/release/photocraft-${{ env.PHOTOCRAFT_VERSION }}-linux-x86_64.AppImage
+          if-no-files-found: error
