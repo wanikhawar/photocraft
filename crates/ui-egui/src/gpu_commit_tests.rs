@@ -5,6 +5,8 @@
 //! few 1e-6 of the CPU's coverage, so within one 8-bit step of its pixels; R16F rounds each blend
 //! (lavapipe worse than a GPU, see `crates/gpu/tests/it/stamp.rs`), so it is allowed three.
 
+use std::time::{Duration, Instant};
+
 use photocraft_engine::Session;
 use photocraft_engine::brush_cmds::{LiveStroke, LiveStrokeExt};
 use photocraft_engine::paint::{StrokePoint, TipGeometry};
@@ -79,10 +81,15 @@ fn read_all(
     tag: u64,
 ) -> Vec<((i32, i32), Vec<f32>, u64)> {
     let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
     for _ in 0..100 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let taken = rb.request(comp, ctx.device(), ctx.queue(), layer, &keys, tag).unwrap();
         keys.drain(..taken);
-        out.extend(rb.poll(ctx.device(), Some(std::time::Duration::from_secs(30))));
+        out.extend(rb.poll(ctx.device(), Some(left)));
         if keys.is_empty() && rb.in_flight() == 0 {
             break;
         }

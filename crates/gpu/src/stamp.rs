@@ -24,7 +24,7 @@ use super::consts::STRIDE;
 use super::paging::{cell_rect, first_error};
 use super::textures::{Cell, Resident, TexKind};
 use super::tile_readback::TILE;
-use super::{Compositor, DocId, HashMap, LayerId, PixelFormat, Rect, Role, Unsupported};
+use super::{Compositor, DocId, HashMap, LayerId, PixelFormat, Rect, Role, TILE_SIZE, Unsupported};
 
 /// The precision an external mask is stored in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +348,11 @@ impl Compositor {
     /// the resident budget. Nothing of the mask changes ([`Self::commit_cells`] does that): on an
     /// error what was stamped before stays as it was.
     fn prepare_cells(&mut self, device: &wgpu::Device, layer: LayerId, ext: &External, rects: &[Rect]) -> Result<PreparedCells, Unsupported> {
+        // `tile_grid` rounds an edge this close to `i32::MAX` down, which would lose coverage.
+        let limit = i32::MAX - TILE_SIZE;
+        if rects.iter().any(|r| !r.is_empty() && (r.x1 > limit || r.y1 > limit)) {
+            return Err(Unsupported("a dab reaches past the coordinates the stroke's mask can cover".into()));
+        }
         // A rectangle whose own pixels can never fit is refused before its cells are listed.
         if rects.iter().any(|r| mask_bytes(*r, ext.kind) > self.resident_budget) {
             return Err(over_budget());
@@ -356,6 +361,8 @@ impl Compositor {
         let incoming =
             plans.iter().map(|p| mask_bytes(p.desired, ext.kind).saturating_sub(p.old.map_or(0, |o| mask_bytes(o, ext.kind)))).fold(0u64, u64::saturating_add);
         if incoming > 0 {
+            // No render is running, so the pages the last one used are free to evict too.
+            self.stamp += 1;
             self.evict_residents(self.resident_budget, incoming, None);
             if self.resident_bytes().saturating_add(incoming) > self.resident_budget {
                 return Err(over_budget());
@@ -534,7 +541,8 @@ impl Compositor {
     /// recording one pass per cell they reach into `encoder`. Cells are made or grown wherever the
     /// dabs reach, zeroed, so the caller passes the dabs the stroke paints. The caller submits
     /// `encoder` before (or with) the render that shows the mask. A mask that doesn't fit the
-    /// resident budget, or can't be allocated, is [`Unsupported`], and none of `dabs` is stamped.
+    /// resident budget, or can't be allocated, and a dab within a tile of `i32::MAX`, are
+    /// [`Unsupported`], and none of `dabs` is stamped.
     pub fn stamp_dabs(
         &mut self,
         device: &wgpu::Device,

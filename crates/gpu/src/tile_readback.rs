@@ -6,10 +6,13 @@
 //! 256-byte copy alignment: an R32F row of 64 is exactly that, an R16F row takes 128 of 256
 //! bytes) and starts mapping it; [`MaskReadback::poll`] returns the tiles of the requests that
 //! finished, in the order they were requested, converting R16F to `f32`. At most
-//! [`MAX_IN_FLIGHT`] requests are out at once and as many idle buffers are kept for reuse
-//! (each at most 4 MiB, 32 MiB together), so a stroke's read-back memory stays bounded (the end
-//! of a stroke asks for all it has left with [`MaskReadback::request_all`]). The handle is shared
-//! (`Clone`): one thread may request while another polls, but only one thread polls at a time.
+//! [`MAX_IN_FLIGHT`] requests are out at once, and at most as many staging buffers are held,
+//! idle ones kept for reuse included (each at most 4 MiB, 32 MiB together), so a stroke's
+//! read-back memory stays bounded. The end of a stroke asks for all it has left with
+//! [`MaskReadback::request_all`], which goes past both counts: each of its requests holds a
+//! buffer until it is returned, so the memory then grows with the tiles asked for, and no idle
+//! buffer is kept while more than [`MAX_IN_FLIGHT`] are held. The handle is shared (`Clone`):
+//! one thread may request while another polls, but only one thread polls at a time.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,7 +26,8 @@ pub const TILE: i32 = 64;
 const TILE_BYTES: u64 = 64 * 256;
 /// Tiles one staging buffer holds (4 MiB).
 pub const MAX_TILES_PER_BUFFER: usize = 256;
-/// Requests in flight at most, and idle staging buffers kept.
+/// Requests in flight at most, and staging buffers held ([`MaskReadback::request_all`] goes past
+/// both).
 pub const MAX_IN_FLIGHT: usize = 8;
 
 const PENDING: u8 = 0;
@@ -47,6 +51,27 @@ struct State {
     pool: Vec<wgpu::Buffer>,
     flights: VecDeque<Flight>,
     bytes: u64,
+    /// Requests [`MaskReadback::poll`] has taken off `flights` and not yet returned, with the
+    /// number and bytes of their staging buffers.
+    decoding: usize,
+    decoding_buffers: usize,
+    decoding_bytes: u64,
+}
+
+impl State {
+    fn in_flight(&self) -> usize {
+        self.flights.len() + self.decoding
+    }
+
+    /// Drop idle buffers, smallest first, until `new` more keep the buffers held within
+    /// [`MAX_IN_FLIGHT`], or none is idle.
+    fn make_room(&mut self, new: usize) {
+        let busy = self.flights.iter().filter(|f| f.buffer.is_some()).count() + self.decoding_buffers;
+        while self.pool.len() + busy + new > MAX_IN_FLIGHT {
+            let Some(smallest) = self.pool.iter().enumerate().min_by_key(|(_, b)| b.size()).map(|(i, _)| i) else { break };
+            self.pool.swap_remove(smallest);
+        }
+    }
 }
 
 /// A shared queue of coverage-tile read-backs.
@@ -72,12 +97,12 @@ impl MaskReadback {
     /// Bytes of the staging buffers held now, idle and in flight.
     pub fn staging_bytes(&self) -> u64 {
         let s = self.state();
-        s.pool.iter().chain(s.flights.iter().filter_map(|f| f.buffer.as_ref())).map(wgpu::Buffer::size).sum()
+        s.pool.iter().chain(s.flights.iter().filter_map(|f| f.buffer.as_ref())).map(wgpu::Buffer::size).sum::<u64>() + s.decoding_bytes
     }
 
     /// Requests made and not yet returned by [`poll`](Self::poll).
     pub fn in_flight(&self) -> usize {
-        self.state().flights.len()
+        self.state().in_flight()
     }
 
     /// Ask for the coverage tiles `keys` (`(x / 64, y / 64)`) of `layer`'s external mask as they
@@ -134,18 +159,20 @@ impl MaskReadback {
         }
         let mut state = self.state();
         let take = keys.len().min(MAX_TILES_PER_BUFFER);
-        if take == 0 || (capped && state.flights.len() >= MAX_IN_FLIGHT) {
+        if take == 0 || (capped && state.in_flight() >= MAX_IN_FLIGHT) {
             return Ok(0);
         }
         let cells = comp.external_mask_cells(layer);
+        let side = i64::from(TILE);
         let mut slots = Vec::with_capacity(take);
         let mut copies = Vec::new();
         for &key in keys.iter().take(take) {
-            let (x, y) = (key.0 * TILE, key.1 * TILE);
-            let held = cells.iter().find(|(r, _)| r.x0 <= x && x + TILE <= r.x1 && r.y0 <= y && y + TILE <= r.y1);
+            // In i64: a far enough key's pixels do not fit i32.
+            let (x, y) = (i64::from(key.0) * side, i64::from(key.1) * side);
+            let held = cells.iter().find(|(r, _)| i64::from(r.x0) <= x && x + side <= i64::from(r.x1) && i64::from(r.y0) <= y && y + side <= i64::from(r.y1));
             slots.push((key, held.map(|_| copies.len() as u32)));
             if let Some((r, t)) = held {
-                copies.push((*t, (x - r.x0) as u32, (y - r.y0) as u32));
+                copies.push((*t, (x - i64::from(r.x0)) as u32, (y - i64::from(r.y0)) as u32));
             }
         }
         let half = copies.first().is_some_and(|(t, _, _)| t.format() == wgpu::TextureFormat::R16Float);
@@ -156,12 +183,15 @@ impl MaskReadback {
             let pooled = state.pool.iter().enumerate().filter(|(_, b)| b.size() >= need).min_by_key(|(_, b)| b.size()).map(|(i, _)| i);
             let buffer = match pooled {
                 Some(i) => state.pool.swap_remove(i),
-                None => device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("pc_mask_readback"),
-                    size: need,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
+                None => {
+                    state.make_room(1);
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("pc_mask_readback"),
+                        size: need,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                }
             };
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_mask_readback") });
             for (i, (texture, x, y)) in copies.iter().enumerate() {
@@ -195,16 +225,22 @@ impl MaskReadback {
             Some(timeout) => wgpu::PollType::Wait { submission_index: None, timeout: Some(timeout) },
             None => wgpu::PollType::Poll,
         });
-        let ready = {
+        let (ready, decoding, buffers, bytes) = {
             let mut state = self.state();
             let mut ready = Vec::new();
             while state.flights.front().is_some_and(|f| f.buffer.is_none() || f.state.load(Ordering::Acquire) != PENDING) {
                 let Some(flight) = state.flights.pop_front() else { break };
                 ready.push(flight);
             }
-            ready
+            let (decoding, buffers) = (ready.len(), ready.iter().filter(|f| f.buffer.is_some()).count());
+            let bytes: u64 = ready.iter().filter_map(|f| f.buffer.as_ref()).map(wgpu::Buffer::size).sum();
+            state.decoding += decoding;
+            state.decoding_buffers += buffers;
+            state.decoding_bytes += bytes;
+            (ready, decoding, buffers, bytes)
         };
-        // Decoded without the lock, so that requests don't wait for it.
+        // Decoded without the lock, so that requests don't wait for it. They stay counted until
+        // the buffers are back in the pool.
         let mut out = Vec::new();
         let mut idle = Vec::new();
         for flight in ready {
@@ -242,10 +278,11 @@ impl MaskReadback {
         }
         let mut state = self.state();
         state.pool.append(&mut idle);
-        while state.pool.len() > MAX_IN_FLIGHT {
-            let Some(smallest) = state.pool.iter().enumerate().min_by_key(|(_, b)| b.size()).map(|(i, _)| i) else { break };
-            state.pool.swap_remove(smallest);
-        }
+        state.decoding -= decoding;
+        state.decoding_buffers -= buffers;
+        state.decoding_bytes -= bytes;
+        // After `request_all`, more buffers may have come back than are kept.
+        state.make_room(0);
         out
     }
 }
