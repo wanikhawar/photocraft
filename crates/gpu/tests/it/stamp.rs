@@ -3,6 +3,8 @@
 //! The CPU's coverage (`StrokeRenderer`) is the reference, so every comparison here feeds both the
 //! same dabs.
 
+use std::time::{Duration, Instant};
+
 use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{Adjustment, Color, Document, Fill, Layer, LayerContent, LayerId, LayerMask, Size};
 use photocraft_geom::Rect;
@@ -71,7 +73,7 @@ const W: i32 = 640;
 const H: i32 = 480;
 
 /// How long a test waits for the GPU.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const WAIT: Duration = Duration::from_secs(30);
 
 /// A plain round dab of `radius` at (x, y).
 fn dab_at(x: f64, y: f64, radius: f32) -> GpuDab {
@@ -85,15 +87,22 @@ fn every_cell() -> Vec<GpuDab> {
     [(100.0, 100.0), (356.0, 100.0), (612.0, 100.0), (100.0, 356.0), (356.0, 356.0), (612.0, 356.0)].map(|(x, y)| dab_at(x, y, 10.0)).to_vec()
 }
 
+/// What is left of `deadline` for one more poll; `None` once it has passed.
+fn time_left(deadline: Instant) -> Option<Duration> {
+    Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+}
+
 /// Ask for `keys` as of `tag` and poll until every request is answered.
 fn read_back(g: &Gpu, readback: &MaskReadback, layer: LayerId, keys: &[(i32, i32)], tag: u64) -> Vec<((i32, i32), Vec<f32>, u64)> {
     let mut pending = keys.to_vec();
     let mut tiles = Vec::new();
+    let deadline = Instant::now() + WAIT;
     for _ in 0..100 {
+        let Some(left) = time_left(deadline) else { break };
         let taken = readback.request(&g.comp, &g.device, &g.queue, layer, &pending, tag).expect("a layer with an external mask");
         pending.drain(..taken);
         assert!(readback.in_flight() <= MAX_IN_FLIGHT);
-        tiles.extend(readback.poll(&g.device, Some(WAIT)));
+        tiles.extend(readback.poll(&g.device, Some(left)));
         if pending.is_empty() && readback.in_flight() == 0 {
             break;
         }
@@ -169,7 +178,7 @@ fn read(g: &Gpu, texture: &wgpu::Texture, rect: Rect) -> Vec<f32> {
         let _ = send.send(r);
     });
     g.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(WAIT) }).unwrap();
-    receive.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap();
+    receive.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
     let data = buffer.slice(..).get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((w * h) as usize);
     for y in 0..h as usize {
@@ -436,8 +445,10 @@ fn zero_tiles_come_back_in_request_order() {
         assert_eq!(readback.request(&g.comp, &g.device, &g.queue, layer, &[key], tag), Ok(1));
     }
     let mut tags = Vec::new();
+    let deadline = Instant::now() + WAIT;
     for _ in 0..100 {
-        tags.extend(readback.poll(&g.device, Some(WAIT)).into_iter().map(|(_, _, tag)| tag));
+        let Some(left) = time_left(deadline) else { break };
+        tags.extend(readback.poll(&g.device, Some(left)).into_iter().map(|(_, _, tag)| tag));
         if readback.in_flight() == 0 {
             break;
         }
@@ -483,6 +494,20 @@ fn the_readback_pool_keeps_a_bounded_number_of_bytes() {
     }
     let bound = (MAX_IN_FLIGHT * MAX_TILES_PER_BUFFER) as u64 * 64 * 256;
     assert!(readback.staging_bytes() <= bound, "with a full queue: {} bytes held", readback.staging_bytes());
+}
+
+/// A tile whose pixels do not fit `i32` is one no texture holds.
+#[test]
+fn a_tile_past_the_coordinates_reads_as_zeros() {
+    let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut g) = gpu() else { return };
+    let (doc, layer) = document(1.0);
+    g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
+    stamp(&mut g, layer, &[dab_at(100.0, 100.0, 10.0)]);
+    let key = (40_000_000, i32::MIN);
+    let tiles = read_back(&g, &MaskReadback::new(), layer, &[key], 1);
+    assert_eq!(tiles[0].0, key);
+    assert!(tiles[0].1.iter().all(|v| *v == 0.0), "no texture, no coverage");
 }
 
 /// A lost mask is an error, not tiles of zeros; and a layer's ordinary mask is not an external

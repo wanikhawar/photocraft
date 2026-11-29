@@ -128,14 +128,16 @@ impl MaskReadback {
             return Ok(0);
         }
         let cells = comp.external_mask_cells(layer);
+        let side = i64::from(TILE);
         let mut slots = Vec::with_capacity(take);
         let mut copies = Vec::new();
         for &key in keys.iter().take(take) {
-            let (x, y) = (key.0 * TILE, key.1 * TILE);
-            let held = cells.iter().find(|(r, _)| r.x0 <= x && x + TILE <= r.x1 && r.y0 <= y && y + TILE <= r.y1);
+            // In i64: a far enough key's pixels do not fit i32.
+            let (x, y) = (i64::from(key.0) * side, i64::from(key.1) * side);
+            let held = cells.iter().find(|(r, _)| i64::from(r.x0) <= x && x + side <= i64::from(r.x1) && i64::from(r.y0) <= y && y + side <= i64::from(r.y1));
             slots.push((key, held.map(|_| copies.len() as u32)));
             if let Some((r, t)) = held {
-                copies.push((*t, (x - r.x0) as u32, (y - r.y0) as u32));
+                copies.push((*t, (x - i64::from(r.x0)) as u32, (y - i64::from(r.y0)) as u32));
             }
         }
         let half = copies.first().is_some_and(|(t, _, _)| t.format() == wgpu::TextureFormat::R16Float);
