@@ -75,11 +75,11 @@ fn mix(a: [f32; 4], b: [f32; 4], k: f32) -> [f32; 4] {
 
 /// Whether any Advanced Blending option changes how `layer` (with its clipping group `clipped`)
 /// composites. This is the full set the CPU path implements. The GPU compositor runs knockout,
-/// clipped layers blended individually and Transparency Shapes Layer off itself and sends the
-/// rest (Blend Interior Effects as Group with effects, and masks hiding effects) to the CPU path,
-/// as it does Transparency Shapes Layer off with effects or a special-eight blend on a layer drawn
-/// atop its clipping base (Blend Clipped Layers as Group on), Color Burn, Color Dodge, Vivid Light
-/// or Hard Mix with it off in a 16/32-bit document (or, on a layer without effects, on half-float
+/// clipped layers blended individually, Transparency Shapes Layer off and masks hiding effects
+/// itself and sends the rest (Blend Interior Effects as Group with effects) to the CPU path, as it
+/// does Transparency Shapes Layer off with effects or a special-eight blend on a layer drawn atop
+/// its clipping base (Blend Clipped Layers as Group on), Color Burn, Color Dodge, Vivid Light or
+/// Hard Mix with it off in a 16/32-bit document (or, on a layer without effects, on half-float
 /// accumulation), and individually blended clipped layers on a 32-bit base that takes several
 /// passes or wears a 16-bit, vector or feathered mask; its own gates are
 /// `plan::lower::advanced_on_cpu`, `plan::lower::clipped_on_cpu` and the planner and compositor
@@ -292,7 +292,7 @@ pub fn hides_effects(layer: &Layer) -> bool {
 /// The layer whose content and effect maps are composited: `layer` itself, or (when a mask hides
 /// its effects) a copy without that mask. Pixels are shared copy-on-write, so the copy costs a
 /// tile table, and its effect maps cache under their own key.
-pub(crate) fn effects_source(layer: &Layer) -> Cow<'_, Layer> {
+pub fn effects_source(layer: &Layer) -> Cow<'_, Layer> {
     if !hides_effects(layer) {
         return Cow::Borrowed(layer);
     }
@@ -320,10 +320,19 @@ pub(crate) fn hiding_mask(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Vec<f32
 }
 
 /// Mix `out` back towards `before` where `mask` hides the layer: `out ← mix(before, out, mask)`.
-pub(crate) fn apply_hiding_mask(out: &mut Buffer, before: &Buffer, mask: &[f32]) {
-    for ((p, b), k) in out.px.iter_mut().zip(&before.px).zip(mask) {
-        if *k < 1.0 {
-            *p = mix(*b, *p, k.max(0.0));
+/// Where the mask is fully hiding (≤ 0), and outside the layer's `reach`
+/// (`extents::effects_reach`), `before` is copied as it was; where the mask lets everything through
+/// (≥ 1) `out` stays. So HDR values survive both, whether or not a tile skips the layer
+/// (`content::empty_in`); only the partial mix, within reach, clamps.
+pub(crate) fn apply_hiding_mask(out: &mut Buffer, before: &Buffer, mask: &[f32], reach: Option<Rect>) {
+    let rect = out.rect;
+    let width = (rect.width() as usize).max(1);
+    for (i, ((p, b), k)) in out.px.iter_mut().zip(&before.px).zip(mask).enumerate() {
+        let outside = reach.is_some_and(|r| !r.contains(rect.x0 + (i % width) as i32, rect.y0 + (i / width) as i32));
+        if outside || *k <= 0.0 {
+            *p = *b;
+        } else if *k < 1.0 {
+            *p = mix(*b, *p, *k);
         }
     }
 }

@@ -23,6 +23,19 @@ pub(super) struct Planner<'a> {
     luts: std::cell::Cell<usize>,
     /// Where the stack being planned sits, for knockouts (`compose::advanced::Scope`).
     scope: Scope,
+    /// The layer whose content and effects are being planned without the masks that hide its
+    /// effects (`effects_hiding`, `compose::advanced::effects_source`): `mask_use` leaves those
+    /// masks out for this layer only (by identity; its children and clipped layers are others).
+    unhid: Option<&'a Layer>,
+}
+
+/// Which of a layer's masks a `MaskUse` combines: all of them, or the ones that hide its effects
+/// (`AdvancedBlending::layer_mask_hides_effects`, `vector_mask_hides_effects`) or the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Masks {
+    All,
+    Visible,
+    Hiding,
 }
 
 /// Most gradient lookup tables one plan keeps (64 MiB): a nested clipped pass-through group
@@ -114,10 +127,13 @@ pub const F_ADD_DIFF: u32 = 16384;
 
 /// `Lerp`: A mixed towards B by C's alpha × `opacity` (`compose::advanced::knockout_with`: the
 /// backdrop becomes the knockout target B inside the layer's shape C); `p0.y` set keeps A's alpha
-/// from growing (clipped layers); `p0.z` set is `compose::advanced::composite_clipped_individually_with`:
-/// B is kept where C's coverage reaches 1 (values above 1 survive) and elsewhere the clamped mix
-/// applies, also at coverage 0. `p0.x` set: C is an `F_COVER` record, which already holds the
-/// coverage times its opacity (the mix's `opacity` is 1).
+/// from growing (clipped layers). `p0.z` set is `compose::advanced::composite_clipped_individually_with`
+/// (A the base's result so far, B the clipped layer composited onto it, C the base's coverage) and
+/// `compose::advanced::apply_hiding_mask` (A the backdrop, B the layer with its effects, C the
+/// masks that hide the effects): B unchanged where C is 1 or more, else the mix, which clamps even
+/// where C is 0. `p0.x` set: C is an `F_COVER` record, which already holds the coverage times its
+/// opacity (the mix's `opacity` is 1) and says whether it is full or none. `p0.w` set (masks
+/// hiding effects): A unchanged without coverage.
 pub const F_MIX_C: u32 = 4_194_304;
 
 /// `Content`: the pass writes a coverage record instead of pixels, of k = alpha × mask × the
@@ -235,6 +251,7 @@ impl<'a> Planner<'a> {
             visits: 0,
             luts: std::cell::Cell::new(0),
             scope: Scope::ROOT,
+            unhid: None,
         }
     }
 
@@ -431,16 +448,68 @@ impl<'a> Planner<'a> {
     }
 
     fn mask_use(&self, layer: &'a Layer) -> Option<MaskUse<'a>> {
-        if let Some(c) = photocraft_compose::masks::combined_mask(layer, self.cx.canvas) {
-            let default = c.default_pixel().first().copied().unwrap_or(1.0);
-            return Some(MaskUse { layer: layer.id, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
+        let which = if self.unhid.is_some_and(|u| std::ptr::eq(u, layer)) { Masks::Visible } else { Masks::All };
+        self.mask_use_of(layer, which)
+    }
+
+    /// `compose::fill_frame` of what the CPU lays a fill out from: `effects_source(layer)`, without
+    /// the masks that hide its effects, while those are left out (`unhid`).
+    fn fill_frame(&self, layer: &Layer) -> Rect {
+        if self.unhid.is_some_and(|u| std::ptr::eq(u, layer)) {
+            photocraft_compose::fill_frame(&photocraft_compose::advanced::effects_source(layer), self.cx.canvas)
+        } else {
+            photocraft_compose::fill_frame(layer, self.cx.canvas)
         }
-        let m = layer.mask.as_ref()?;
+    }
+
+    /// Whether `layer` has masks to apply to its content (`mask_use` may still find them disabled).
+    fn has_masks(&self, layer: &Layer) -> bool {
+        if self.unhid.is_some_and(|u| std::ptr::eq(u, layer)) {
+            let a = &layer.advanced;
+            (layer.mask.is_some() && !a.layer_mask_hides_effects) || (layer.vector_mask.is_some() && !a.vector_mask_hides_effects)
+        } else {
+            layer.mask.is_some() || layer.vector_mask.is_some()
+        }
+    }
+
+    /// The masks `which` of `layer` as one mask, as `compose::mask_vals` combines them.
+    fn mask_use_of(&self, layer: &'a Layer, which: Masks) -> Option<MaskUse<'a>> {
+        let a = &layer.advanced;
+        let (layer_mask, vector_mask) = match which {
+            Masks::All => (true, true),
+            Masks::Visible => (!a.layer_mask_hides_effects, !a.vector_mask_hides_effects),
+            Masks::Hiding => (a.layer_mask_hides_effects, a.vector_mask_hides_effects),
+        };
+        // A mask texture is cached by layer id and role; each set of masks is another surface than
+        // all of the layer's masks, which one plan may also use (its knockout shape).
+        let role = match which {
+            Masks::All => Role::Mask,
+            Masks::Visible => Role::VisibleMask,
+            Masks::Hiding => Role::HidingMask,
+        };
+        let pixel = layer.mask.as_ref().filter(|_| layer_mask);
+        let only;
+        let source = if which == Masks::All {
+            layer
+        } else {
+            let mut o = Layer::new(layer.name.clone(), LayerContent::Raster(Surface::new(photocraft_color::PixelFormat::RGBA32F)));
+            o.id = layer.id;
+            o.mask = pixel.cloned();
+            o.vector_mask = layer.vector_mask.clone().filter(|_| vector_mask);
+            only = o;
+            &only
+        };
+        if let Some(c) = photocraft_compose::masks::combined_mask(source, self.cx.canvas) {
+            let default = c.default_pixel().first().copied().unwrap_or(1.0);
+            return Some(MaskUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
+        }
+        let m = pixel?;
         if !m.enabled {
             return None;
         }
         Some(MaskUse {
             layer: layer.id,
+            role,
             surface: SurfaceRef::Doc(&m.surface),
             density: m.density,
             default: m.surface.default_pixel().first().copied().unwrap_or(1.0),
@@ -496,11 +565,11 @@ impl<'a> Planner<'a> {
     /// Blending Options › Advanced Blending: knockout (shallow and deep, also of clipped layers),
     /// Transparency Shapes Layer off (`F_SHAPELESS`, and the whole-layer effect shape in
     /// `effects`) and clipped layers blended individually (`clipped_individually`) run on the
-    /// GPU. Blend Interior Effects as Group with effects and masks hiding effects have no GPU
-    /// pass: documents using them are composited on the CPU (`photocraft_compose::advanced`), as
-    /// are Color Burn, Color Dodge, Vivid Light and Hard Mix layers with Transparency Shapes Layer
-    /// off in 16/32-bit documents.
-    /// Layers at the reference editor's defaults pass this check for free.
+    /// GPU, and so do masks hiding effects (`effects_hiding`). Blend Interior Effects as Group with
+    /// effects has no GPU pass: documents using it are composited on the CPU
+    /// (`photocraft_compose::advanced`), as are Color Burn, Color Dodge, Vivid Light and Hard Mix
+    /// layers with Transparency Shapes Layer off in 16/32-bit documents. Layers at the reference
+    /// editor's defaults pass this check for free.
     fn check_advanced(&self, layer: &Layer) -> Result<(), Unsupported> {
         if let Some(option) = advanced_on_cpu(layer, self.cx.depth) {
             return Err(Unsupported(format!("Advanced Blending on `{}`: {option} (composited on the CPU)", layer.name)));
@@ -731,7 +800,7 @@ impl<'a> Planner<'a> {
         }
 
         if has_effects(layer) {
-            return self.effects(layer, &visible_clipped, backdrop, false);
+            return self.effects_hiding(layer, &visible_clipped, backdrop, false);
         }
 
         if let LayerContent::Shape(sh) = &layer.content
@@ -868,7 +937,7 @@ impl<'a> Planner<'a> {
             LayerContent::Group(g) => {
                 let empty = self.clear();
                 let mut s = self.in_scope(Scope::ISOLATED, |s| s.stack(&g.children, empty))?;
-                if layer.mask.is_some() || layer.vector_mask.is_some() {
+                if self.has_masks(layer) {
                     let mut p = Pass::new(Kernel::Mask, 0);
                     p.a = Some(s);
                     p.mask = self.mask_use(layer);
@@ -891,12 +960,12 @@ impl<'a> Planner<'a> {
                 // when missing), then the layer's masks.
                 let empty = self.clear();
                 let Some(pat) = photocraft_doc::pattern::find(self.cx.patterns, id, name).filter(|p| p.is_paintable()) else { return Ok(empty) };
-                let frame = photocraft_compose::fill_frame(layer, self.cx.canvas);
+                let frame = self.fill_frame(layer);
                 let anchor = if frame.is_empty() { (0.0, 0.0) } else { (f64::from(frame.x0), f64::from(frame.y0)) };
                 let paint = Paint::Pattern(pat, placement(anchor, *link, *phase, *scale, *angle));
                 let canvas = self.cx.canvas;
                 let s = self.paint(empty, empty, Cov::One, &paint, BlendMode::Normal, 1.0, 0, canvas, canvas);
-                if layer.mask.is_some() || layer.vector_mask.is_some() {
+                if self.has_masks(layer) {
                     let mut p = Pass::new(Kernel::Mask, 0);
                     p.a = Some(s);
                     p.mask = self.mask_use(layer);
@@ -918,7 +987,7 @@ impl<'a> Planner<'a> {
         match &layer.content {
             LayerContent::Fill(f) => match &layer.fill_cache {
                 Some(c) if c.fill == *f => self.surface_tex(&mut p, layer.id, &c.surface),
-                _ => self.fill(&mut p, f, photocraft_compose::fill_frame(layer, self.cx.canvas))?,
+                _ => self.fill(&mut p, f, self.fill_frame(layer))?,
             },
             _ => {
                 if let Some(s) = layer.surface() {
@@ -1003,7 +1072,7 @@ impl<'a> Planner<'a> {
             return Ok(self.emit(p));
         }
         if has_effects(layer) {
-            return self.effects(layer, &[], base, true);
+            return self.effects_hiding(layer, &[], base, true);
         }
         let content = self.content(layer)?;
         let mut p = Pass::new(Kernel::Atop, 0);
@@ -1039,6 +1108,52 @@ impl<'a> Planner<'a> {
         p.params = params;
         p.lut = lut;
         Ok(self.emit(p))
+    }
+
+    /// `effects`, for a layer whose masks may hide its effects (`compose::advanced::hides_effects`):
+    /// the layer's content and effects are planned without those masks (`unhid`; the effect maps
+    /// are built from `effects_source`), then the finished result is mixed back towards the
+    /// backdrop by them (`advanced::apply_hiding_mask`: `mix(before, after, k)`, B untouched where
+    /// `k >= 1` and A where `k <= 0`, so HDR values survive: `p0.z` and `p0.w`). `k` comes as an
+    /// `F_COVER` record (`p0.x`), so a half-float slot can't make partial coverage full or none.
+    /// The mix runs only within the layer's reach (`photocraft_compose::effects_reach`), as on the
+    /// CPU. Drawn atop a clipping base the same mix works on the base's own alpha, which both sides
+    /// share: the CPU's opaque copies of the base give the same colours. Consumes `backdrop`.
+    fn effects_hiding(&mut self, layer: &'a Layer, clipped: &[&'a Layer], backdrop: Slot, atop: bool) -> Result<Slot, Unsupported> {
+        if !photocraft_compose::advanced::hides_effects(layer) {
+            return self.effects(layer, clipped, backdrop, atop);
+        }
+        let before = self.retain(backdrop);
+        let outer = self.unhid.replace(layer);
+        let after = self.effects(layer, clipped, backdrop, atop);
+        self.unhid = outer;
+        let after = after?;
+        let Some(hide) = self.mask_use_of(layer, Masks::Hiding) else {
+            self.release(before);
+            return Ok(after);
+        };
+        // Outside the layer's reach the CPU leaves the backdrop alone, however partial the mask is
+        // there (`advanced::apply_hiding_mask`): the mix runs only within it.
+        let reach = photocraft_compose::effects_reach(layer).filter(|r| !r.contains_rect(&self.cx.canvas));
+        let outside = reach.map(|r| (self.retain(before), r));
+        let mut p = Pass::new(Kernel::Content, 0);
+        p.color = [1.0; 4];
+        p.mask = Some(hide);
+        p.flags = F_COVER;
+        let shape = self.emit(p);
+        let mut p = Pass::new(Kernel::Lerp, 0);
+        p.a = Some(before);
+        p.b = Some(after);
+        p.c = Some(shape);
+        p.flags = F_MIX_C;
+        p.params[0] = [1.0, 0.0, 1.0, 1.0];
+        p.opacity = 1.0;
+        p.clip = reach;
+        let mixed = self.emit(p);
+        Ok(match outside {
+            Some((backdrop, r)) => self.write_back(backdrop, mixed, r),
+            None => mixed,
+        })
     }
 
     /// Plans enabled layer effects in the same phase order as the CPU compositor.
@@ -1078,7 +1193,9 @@ impl<'a> Planner<'a> {
             return Err(Unsupported(format!("Stroke Emboss on `{}` (composited on the CPU)", layer.name)));
         }
         let fx = self.fx.len();
-        self.fx.push(FxLayer { layer, region, bounds: sb });
+        // Maps are built from the layer without the masks that hide its effects, and cache under
+        // their own key (`effects_source`; a layer whose masks don't hide them is borrowed).
+        self.fx.push(FxLayer { layer: photocraft_compose::advanced::effects_source(layer), region, bounds: sb });
         let outline = photocraft_compose::effect_outline(layer).is_some();
         // Without Transparency Shapes Layer the content's transparency also acts like fill
         // opacity within the shape (`effects::relative`).
@@ -1343,7 +1460,6 @@ impl<'a> Planner<'a> {
     }
 
     fn effect_inside_strokes(&mut self, work: &mut EffectState<'a>) {
-        let layer = work.layer;
         let rev = work.rev.clone();
         let fx = work.fx;
         let content = work.content;
@@ -1358,6 +1474,7 @@ impl<'a> Planner<'a> {
                 let (in_w, _) = stroke_widths(st);
                 if in_w > 0.0 {
                     let paint = self.fx_paint(&st.paint, anchor);
+                    let frame = self.fx.get(fx).and_then(|f| photocraft_compose::stroke_frame(self.cx.doc, &f.layer, st)).unwrap_or(sb);
                     l = self.paint(
                         l,
                         content,
@@ -1367,7 +1484,7 @@ impl<'a> Planner<'a> {
                         st.common.opacity,
                         if st.common.blend == BlendMode::Normal { F_GATE | F_REPLACE } else { F_GATE },
                         clip,
-                        photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
+                        frame,
                     );
                 }
             }
@@ -1416,7 +1533,6 @@ impl<'a> Planner<'a> {
     }
 
     fn effect_outside_strokes(&mut self, work: &mut EffectState<'a>) {
-        let layer = work.layer;
         let items = work.items.clone();
         let fx = work.fx;
         let content = work.content;
@@ -1449,18 +1565,9 @@ impl<'a> Planner<'a> {
             for (n, &(i, st)) in outs.iter().enumerate() {
                 let paint = self.fx_paint(&st.paint, anchor);
                 let flags = F_STROKE_OUT | if vector_shape { F_VECTOR } else { 0 } | if outline { F_OUTLINE } else { 0 } | if n == 0 { F_FIRST } else { 0 };
+                let frame = self.fx.get(fx).and_then(|f| photocraft_compose::stroke_frame(self.cx.doc, &f.layer, st)).unwrap_or(sb);
                 // Share × blended colour, then coverage (both read the coverage so far).
-                let mut p = self.fx_pass_kernel(
-                    Kernel::FxStroke,
-                    w,
-                    content,
-                    &paint,
-                    st.common.blend,
-                    st.common.opacity,
-                    flags,
-                    clip,
-                    photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
-                );
+                let mut p = self.fx_pass_kernel(Kernel::FxStroke, w, content, &paint, st.common.blend, st.common.opacity, flags, clip, frame);
                 if matches!(paint, Paint::None) {
                     // A missing pattern paints nothing: the stroke's share keeps the result as is.
                     p.params[2][2] = 3.0;
