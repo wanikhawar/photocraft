@@ -681,6 +681,10 @@ pub struct LiveStroke {
     /// Set when the doc shows the stroke as a masked colour layer instead of blended pixels (see
     /// [`overlay_path`]).
     overlay: Option<Overlay>,
+    /// The coverage comes from a GPU ([`LiveStroke::begin_gpu`]): the stroke only generates dabs.
+    gpu: bool,
+    /// [`finish_dabs`](LiveStroke::finish_dabs) has run: a GPU stroke can't commit before it.
+    gpu_finished: bool,
 }
 
 /// Where a live stroke that is shown as a masked layer keeps its mask.
@@ -691,6 +695,21 @@ struct Overlay {
     mask_layer: Vec<usize>,
     /// The mask holds what stays (1 minus the stroke), as the eraser's does.
     invert: bool,
+    /// The colour layer sits in a group that replaces the target (see `enter_overlay`).
+    grouped: bool,
+}
+
+/// A live stroke's document for a GPU that stamps the dabs itself (see
+/// [`LiveStroke::gpu_preview`]).
+pub struct GpuPreview {
+    /// The document as it was when taken: the colour layer's mask is untouched (it reads 0
+    /// everywhere) and the layer's opacity is the brush's, because the GPU's mask holds the raw
+    /// coverage the stroke accumulates.
+    pub doc: std::sync::Arc<photocraft_doc::Document>,
+    /// The colour layer whose mask the GPU owns.
+    pub layer: photocraft_doc::LayerId,
+    /// The brush the stroke's dabs are generated with.
+    pub brush: BrushSettings,
 }
 
 pub use photocraft_engine_core::LiveCommit;
@@ -847,7 +866,7 @@ impl LiveStroke {
     /// Start a live stroke of `cmd`: `paint.stroke` (the Brush and Eraser) or `paint.pencil`.
     /// Committing `cmd` with the same params and `"seed": live.seed` gives the same pixels.
     pub fn begin_with(s: &Session, cmd: &str, p: &Value) -> Result<Self> {
-        Self::begin_mode(s, cmd, p, false)
+        Self::begin_mode(s, cmd, p, false, false)
     }
 
     /// [`begin_with`](Self::begin_with) where the doc shows the stroke as a masked colour layer
@@ -857,10 +876,27 @@ impl LiveStroke {
     /// [`into_commit`](Self::into_commit) still gives the pixels `paint.stroke` writes. A stroke
     /// that cannot be an overlay is [`begin_with`](Self::begin_with)'s.
     pub fn begin_overlay(s: &Session, cmd: &str, p: &Value) -> Result<Self> {
-        Self::begin_mode(s, cmd, p, true)
+        Self::begin_mode(s, cmd, p, true, false)
     }
 
-    fn begin_mode(s: &Session, cmd: &str, p: &Value, overlay: bool) -> Result<Self> {
+    /// [`begin_overlay`](Self::begin_overlay) for a stroke whose coverage a GPU draws (the
+    /// prototype of #17133): nothing is rasterised here. The stroke generates its dabs
+    /// ([`push_dabs`](Self::push_dabs)), the caller stamps them, and at the end hands back the
+    /// coverage of every tile they touched ([`touched_keys`](Self::touched_keys),
+    /// [`feed_coverage`](Self::feed_coverage)); [`into_commit`](Self::into_commit) then
+    /// composites it with the code a CPU stroke's coverage goes through, so only the coverage
+    /// values differ from `paint.stroke`'s. Returns the first points' dabs too. A stroke
+    /// [`gpu_preview`](Self::gpu_preview) refuses is an `Err` with the reason: the caller then
+    /// uses the CPU path.
+    pub fn begin_gpu(s: &Session, cmd: &str, p: &Value) -> Result<(Self, Vec<photocraft_paint::TipGeometry>)> {
+        let mut live = Self::begin_mode(s, cmd, p, true, true)?;
+        let captured = crate::channel_cmds::inject_target(s, cmd, p.clone());
+        let pts = parse_points(&captured, cmd)?;
+        let dabs = live.push_dabs(&pts)?;
+        Ok((live, dabs))
+    }
+
+    fn begin_mode(s: &Session, cmd: &str, p: &Value, overlay: bool, gpu: bool) -> Result<Self> {
         let captured = crate::channel_cmds::inject_target(s, cmd, p.clone());
         let p = &captured;
         has_paintable(s).map_err(EngineError::Other)?;
@@ -889,6 +925,7 @@ impl LiveStroke {
             apply_auto_erase(&mut brush, surf, pts.first(), fg, s.tools.background, bg_inks);
         }
         let renderer = StrokeRenderer::new(&brush, Some(surf.format()), zoom).with_clip(clip);
+        let renderer = if gpu { renderer.gpu_coverage() } else { renderer };
         let symmetry = s.active().and_then(|st| st.symmetry.clone());
         let mirrors: Vec<_> =
             (0..symmetry.as_ref().map_or(0, |s| s.mirror_count())).map(|_| StrokeRenderer::new(&brush, Some(surf.format()), zoom).with_clip(clip)).collect();
@@ -917,9 +954,18 @@ impl LiveStroke {
             points: Vec::new(),
             base,
             overlay: None,
+            gpu: false,
+            gpu_finished: false,
         };
         if let Some(path) = overlay_at {
             live.enter_overlay(&path, paint, erase, fmt);
+        }
+        if gpu {
+            if let Some(why) = live.gpu_refusal() {
+                return Err(bad(cmd, format!("a GPU stroke is not possible: {why}")));
+            }
+            live.gpu = true;
+            return Ok(live);
         }
         live.push(&pts)?;
         Ok(live)
@@ -927,7 +973,24 @@ impl LiveStroke {
 
     /// The stroke as its commit would take it over (see [`LiveCommit`]).
     pub fn into_commit(mut self) -> Result<LiveCommit> {
-        let (surface, bounds) = if self.overlay.is_some() {
+        let (surface, bounds) = if self.gpu {
+            // A lone first dab is only made when the stroke ends: without it no tile is unfed.
+            if !self.gpu_finished {
+                return Err(EngineError::Other("the GPU stroke's last dabs were not made (finish_dabs)".into()));
+            }
+            // The coverage came from the GPU: every touched tile must have been fed.
+            let unfed = self.renderer.unfed_count();
+            if unfed > 0 {
+                return Err(EngineError::Other(format!("the GPU stroke has {unfed} coverage tiles that were not read back")));
+            }
+            let mut surf = self.pre.clone();
+            let cmyk = self.cmyk.clone();
+            let (renderer, pre, sel, lock) = (&mut self.renderer, &self.pre, self.sel.as_ref(), self.lock);
+            photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || {
+                renderer.composite(pre, &mut surf, sel, lock, true);
+            });
+            (surf, self.bounds())
+        } else if self.overlay.is_some() {
             // The doc holds no stroke pixels: blend the stroke into the pre-stroke ones as
             // `paint.stroke` does: one composite of every tile of the finished stroke.
             let mut surf = self.pre.clone();
@@ -944,6 +1007,56 @@ impl LiveStroke {
             (surf.clone(), bounds)
         };
         Ok(LiveCommit { mixer: None, cmd: self.cmd, base: self.base, params: self.params, seed: Some(self.seed), points: self.points, surface, bounds })
+    }
+
+    /// The dabs `pts` make, as the GPU's stamper takes them ([`begin_gpu`](Self::begin_gpu)).
+    pub fn push_dabs(&mut self, pts: &[StrokePoint]) -> Result<Vec<photocraft_paint::TipGeometry>> {
+        if !self.gpu {
+            return Err(EngineError::Other("the stroke's coverage is not the GPU's".into()));
+        }
+        check_coords(pts, &self.cmd)?;
+        self.points.extend_from_slice(pts);
+        let dabs = self.renderer.push_dabs(pts);
+        Ok(self.geometry(&dabs))
+    }
+
+    /// The dabs that ending the stroke makes (a lone first dab), to stamp before the last
+    /// read-back.
+    pub fn finish_dabs(&mut self) -> Vec<photocraft_paint::TipGeometry> {
+        let dabs = self.renderer.finish_dabs();
+        self.gpu_finished = true;
+        self.geometry(&dabs)
+    }
+
+    fn geometry(&self, dabs: &[photocraft_paint::Dab]) -> Vec<photocraft_paint::TipGeometry> {
+        dabs.iter().filter_map(|d| self.renderer.ctx.tip_geometry(d)).collect()
+    }
+
+    /// The 64-pixel coverage tiles (keys `(x / 64, y / 64)`) the stroke's dabs touched: what to
+    /// read back from the GPU and [`feed_coverage`](Self::feed_coverage).
+    pub fn touched_keys(&self) -> Vec<(i32, i32)> {
+        self.renderer.touched_keys()
+    }
+
+    /// The coverage tiles to read back now and the epoch to feed them as of, see
+    /// [`StrokeRenderer::calm_keys`]: call it after stamping every dab pushed so far, and read the
+    /// tiles back during the stroke so the end has few left.
+    pub fn calm_keys(&mut self, calm: u64) -> (Vec<(i32, i32)>, u64) {
+        self.renderer.calm_keys(calm)
+    }
+
+    /// Every tile whose coverage is not current and the epoch to feed them as of, see
+    /// [`StrokeRenderer::unfed_keys`]: what is left to read back after
+    /// [`finish_dabs`](Self::finish_dabs) and its stamps.
+    pub fn unfed_keys(&mut self) -> (Vec<(i32, i32)>, u64) {
+        self.renderer.unfed_keys()
+    }
+
+    /// The GPU's coverage of tile `key` (`COV_TILE`² values) as of the epoch its read-back was
+    /// asked for, see [`StrokeRenderer::feed_coverage`]. A feed older than a later touch of the
+    /// tile does not count: [`into_commit`](Self::into_commit) refuses while a tile is unfed.
+    pub fn feed_coverage(&mut self, key: (i32, i32), values: &[f32], as_of: u64) {
+        self.renderer.feed_coverage(key, values, as_of);
     }
 
     /// Whether the doc shows the stroke as a masked colour layer ([`begin_overlay`](Self::begin_overlay))
@@ -991,14 +1104,14 @@ impl LiveStroke {
         if plain {
             if erase {
                 target.mask = Some(mask(1.0));
-                self.overlay = Some(Overlay { mask_layer: path.to_vec(), invert: true });
+                self.overlay = Some(Overlay { mask_layer: path.to_vec(), invert: true, grouped: false });
             } else {
                 let (id, visible) = (target.id, target.visible);
                 let Some((&at, parent)) = path.split_last() else { return };
                 let mut mask_layer = parent.to_vec();
                 mask_layer.push(at + 1);
                 doc.insert_above(Some(id), stroke_layer(visible, self.lock));
-                self.overlay = Some(Overlay { mask_layer, invert: false });
+                self.overlay = Some(Overlay { mask_layer, invert: false, grouped: false });
             }
             return;
         }
@@ -1024,7 +1137,57 @@ impl LiveStroke {
         group.label = original.label;
         group.mask = original.mask;
         *target = group;
-        self.overlay = Some(Overlay { mask_layer, invert: erase });
+        self.overlay = Some(Overlay { mask_layer, invert: erase, grouped: true });
+    }
+
+    /// Why a GPU can't draw this stroke's coverage (see [`gpu_preview`](Self::gpu_preview)).
+    fn gpu_refusal(&self) -> Option<String> {
+        let Some(overlay) = &self.overlay else { return Some("the stroke is not an overlay".into()) };
+        if overlay.grouped {
+            return Some("the target is not a plain layer (the overlay needs a group)".into());
+        }
+        if overlay.invert {
+            return Some("the eraser".into());
+        }
+        // The GPU stamps one pass: the mirrored passes of a symmetric stroke would be lost.
+        if self.symmetry.is_some() || !self.mirrors.is_empty() {
+            return Some("symmetry".into());
+        }
+        if self.sel.is_some() {
+            return Some("a selection".into());
+        }
+        if self.lock {
+            return Some("locked transparency".into());
+        }
+        if self.pre.format().sample != photocraft_color::SampleType::U8 {
+            return Some("a document deeper than 8 bits".into());
+        }
+        photocraft_paint::BrushContext::gpu_stampable(&self.renderer.ctx.brush).err().map(|why| format!("the brush has {why}"))
+    }
+
+    /// The stroke's document for a GPU that stamps the dabs into the colour layer's mask itself
+    /// (the prototype of #17133), or why it cannot: the stroke must be an overlay without a group
+    /// (a plain Normal, fully opaque target without a mask), painting (not erasing) on an 8-bit
+    /// RGB document with no symmetry, selection or transparency lock, with a brush
+    /// [`photocraft_paint::BrushContext::gpu_stampable`] accepts. This document is a snapshot that
+    /// does not change as the stroke goes on. The commit's coverage comes from one of two places:
+    /// an overlay stroke builds it on the CPU ([`push`](Self::push)), while a
+    /// [`begin_gpu`](Self::begin_gpu) stroke's caller stamps the dabs, reads the tiles back,
+    /// [`feed_coverage`](Self::feed_coverage)s them and then calls
+    /// [`into_commit`](Self::into_commit).
+    pub fn gpu_preview(&self) -> std::result::Result<GpuPreview, String> {
+        if let Some(why) = self.gpu_refusal() {
+            return Err(why);
+        }
+        let Some(overlay) = &self.overlay else { return Err("the stroke is not an overlay".into()) };
+        let brush = self.renderer.ctx.brush.clone();
+        let mut doc = (*self.doc).clone();
+        let layer = doc.layer_at_mut(&overlay.mask_layer).ok_or("the colour layer is gone")?;
+        let id = layer.id;
+        layer.opacity = brush.opacity.clamp(0.0, 1.0);
+        let mask = layer.mask.as_mut().ok_or("the colour layer has no mask")?;
+        mask.surface = Surface::with_default(mask.surface.format(), &[0.0]);
+        Ok(GpuPreview { doc: std::sync::Arc::new(doc), layer: id, brush })
     }
 
     /// What an overlay stroke has touched, for a canvas that must redraw it from the committed
@@ -1055,8 +1218,12 @@ impl LiveStroke {
     /// committing it now would: with smoothing, the brush lags behind the pointer and catches up
     /// when the stroke ends, so that catch-up tail is drawn too (and redrawn on every step), and
     /// nothing new appears on release.
-    /// Invalid coordinates reject the whole batch without changing the preview.
+    /// Invalid coordinates reject the whole batch without changing the preview. A GPU stroke
+    /// takes its points through [`push_dabs`](Self::push_dabs) and refuses them here.
     pub fn push(&mut self, pts: &[StrokePoint]) -> Result<Rect> {
+        if self.gpu {
+            return Err(EngineError::Other("the stroke's coverage is the GPU's (push_dabs)".into()));
+        }
         check_coords(pts, &self.cmd)?;
         self.points.extend_from_slice(pts);
         let cmyk = self.cmyk.clone();
@@ -1925,6 +2092,9 @@ mod tests;
 
 #[cfg(test)]
 mod overlay_tests;
+
+#[cfg(test)]
+mod gpu_commit_tests;
 
 #[cfg(test)]
 #[path = "color_replacement_modes_tests.rs"]

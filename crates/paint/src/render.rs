@@ -207,6 +207,80 @@ pub fn texture_combine(mode: MaskMode, v: f32, t: f32, d: f32) -> f32 {
     if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// A plain computed dab as a GPU evaluates it (see [`BrushContext::tip_geometry`]): the numbers
+/// [`BrushContext::rasterize_into`] derives from the dab and the brush, once per dab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TipGeometry {
+    /// The pixels the dab can touch (`dab_rect`).
+    pub rect: Rect,
+    /// Dab centre in document pixels.
+    pub cx: f32,
+    pub cy: f32,
+    /// Roundness clamped as the rasteriser clamps it, and the minor radius `max(r·ro, 0.5)` the
+    /// tip profile is built for.
+    pub ro: f32,
+    pub rm: f32,
+    /// The tip profile: full inside `core`, then a falling edge of width `shoulder`.
+    pub core: f32,
+    pub shoulder: f32,
+    /// Squared distances (in the tip's space) at which the value is cut to 0.
+    pub reach2: f32,
+    pub small_reach2: f32,
+    /// Cosine and sine of the dab angle, and the flips as ±1.
+    pub cs: f32,
+    pub sn: f32,
+    pub fx: f32,
+    pub fy: f32,
+    /// Brush Projection: direction cosine and sine and the stretch `k`; `k` is 0 without it.
+    pub proj: [f32; 3],
+    /// A tip a few pixels across takes each pixel's covered area (a 4×4 grid).
+    pub small: bool,
+    /// Per-dab build-up (flow) and the opacity ceiling it builds towards.
+    pub flow: f32,
+    pub ceil: f32,
+}
+
+impl TipGeometry {
+    /// A pixel offset from the dab centre (`dx`, `dy`, y down) in tip space, as `rasterize_into`
+    /// maps it: to y-up, project, rotate by minus the angle, flip.
+    pub fn to_tip(&self, dx: f32, dy: f32) -> (f32, f32) {
+        let (mut ux, mut uy) = (dx, -dy);
+        let [ax, ay, k] = self.proj;
+        let t = (ux * ax + uy * ay) * k;
+        ux += t * ax;
+        uy += t * ay;
+        ((ux * self.cs + uy * self.sn) * self.fx, (-ux * self.sn + uy * self.cs) * self.fy)
+    }
+
+    /// The tip profile at distance `d` from the centre.
+    pub fn falloff(&self, d: f32) -> f32 {
+        TipProfile { core: self.core, shoulder: self.shoulder, reach: 0.0 }.falloff(d)
+    }
+
+    /// The dab's value (before flow) at the pixel whose centre is `(dx, dy)` from the dab's.
+    pub fn value(&self, dx: f32, dy: f32) -> f32 {
+        let dist2 = |dx: f32, dy: f32| {
+            let (u, v) = self.to_tip(dx, dy);
+            (u * self.ro).powi(2) + v * v
+        };
+        if self.small {
+            if dist2(dx, dy) >= self.small_reach2 {
+                return 0.0;
+            }
+            let mut sum = 0.0;
+            for sy in SUBPIXEL {
+                for sx in SUBPIXEL {
+                    sum += self.falloff(dist2(dx + sx, dy + sy).sqrt());
+                }
+            }
+            sum / (SUBPIXEL.len() * SUBPIXEL.len()) as f32
+        } else {
+            let d2 = dist2(dx, dy);
+            if d2 >= self.reach2 { 0.0 } else { self.falloff(d2.sqrt()) }
+        }
+    }
+}
+
 /// A stroke-ready brush: the settings plus prepared tip mips and texture.
 #[derive(Clone, Debug)]
 pub struct BrushContext {
@@ -300,6 +374,95 @@ impl BrushContext {
             }
             None => square,
         }
+    }
+
+    /// Why a GPU preview cannot stamp this brush's dabs as [`tip_geometry`](Self::tip_geometry)
+    /// describes them, or `Ok` when it can. Only a plain computed round tip qualifies: nothing
+    /// that changes a dab's value per pixel beyond its tip profile (a sampled tip, Dual Brush,
+    /// texture, noise, Wet Edges), nothing that makes a pixel's colour or its ceiling vary (colour
+    /// dynamics, Transfer, pressure opacity), no mode but Normal over the target, no smoothing
+    /// tail and no airbrush build-up (neither is a dab list a push ends with).
+    pub fn gpu_stampable(brush: &BrushSettings) -> Result<(), &'static str> {
+        if !matches!(*brush.tip, TipShape::Round) {
+            return Err("a sampled tip");
+        }
+        let checks = [
+            (brush.dual_brush.enabled, "Dual Brush"),
+            (brush.texture.enabled, "Texture"),
+            (brush.noise, "Noise"),
+            (brush.wet_edges, "Wet Edges"),
+            (brush.scattering.enabled, "Scattering"),
+            (brush.color_dynamics.enabled, "Color Dynamics"),
+            (brush.transfer.enabled, "Transfer"),
+            (brush.pressure_opacity, "pressure opacity"),
+            (brush.aliased, "an aliased tip"),
+            (brush.erase, "the eraser"),
+            (brush.behind, "Behind mode"),
+            (brush.mode != BlendMode::Normal, "a blend mode other than Normal"),
+            (brush.build_up, "Build-up"),
+            (brush.smoothing.enabled && brush.smoothing.amount > 0.0, "smoothing"),
+        ];
+        match checks.iter().find(|(on, _)| *on) {
+            Some((_, what)) => Err(what),
+            None => Ok(()),
+        }
+    }
+
+    /// What a GPU needs to evaluate `d` as [`rasterize_into`](Self::rasterize_into) does for a
+    /// plain computed tip (see [`gpu_stampable`](Self::gpu_stampable)): the pixel at (x, y) takes
+    /// `value × flow`, where `value` is
+    ///
+    /// - with `small` clear: [`TipGeometry::falloff`] at `sqrt((u·ro)² + v²)` where `(u, v)` is
+    ///   [`TipGeometry::to_tip`] of `(x + 0.5 − cx, y + 0.5 − cy)`, and 0 once that squared
+    ///   distance reaches `reach2`;
+    /// - with `small` set (a tip a few pixels across): the mean of that falloff over a 4×4 grid of
+    ///   offsets of ±0.125 and ±0.375 pixel around the pixel centre, and 0 when the squared
+    ///   distance at the centre reaches `small_reach2`.
+    ///
+    /// `None` when the brush is not stampable or the dab has a value the maths does not hold
+    /// (non-finite).
+    pub fn tip_geometry(&self, d: &Dab) -> Option<TipGeometry> {
+        let b = &self.brush;
+        if Self::gpu_stampable(b).is_err() || !(d.radius.is_finite() && d.radius > 0.0 && d.roundness.is_finite() && d.angle.is_finite()) {
+            return None;
+        }
+        if !(d.center.x.is_finite() && d.center.y.is_finite() && d.alpha.is_finite() && d.opacity.is_finite() && d.proj_scale.is_finite()) {
+            return None;
+        }
+        let r = d.radius;
+        let ro = d.roundness.max(0.5 / r).min(1.0);
+        let rm = (r * ro).max(0.5);
+        let profile = TipProfile::new(rm, b.hardness);
+        let reach = profile.reach().max(rm);
+        let (sn, cs) = d.angle.sin_cos();
+        let proj = if d.proj_scale < 0.999 {
+            if !d.proj_angle.is_finite() {
+                return None;
+            }
+            let (ps, pc) = d.proj_angle.sin_cos();
+            [pc, ps, 1.0 / d.proj_scale.max(0.05) - 1.0]
+        } else {
+            [0.0; 3]
+        };
+        Some(TipGeometry {
+            rect: self.dab_rect(d, false),
+            cx: d.center.x as f32,
+            cy: d.center.y as f32,
+            ro,
+            rm,
+            core: profile.core,
+            shoulder: profile.shoulder,
+            reach2: (reach + 0.5) * (reach + 0.5),
+            small_reach2: (reach + 0.75) * (reach + 0.75),
+            cs,
+            sn,
+            fx: if d.flip_x { -1.0 } else { 1.0 },
+            fy: if d.flip_y { -1.0 } else { 1.0 },
+            proj,
+            small: rm < SMALL_TIP_RADIUS,
+            flow: d.alpha,
+            ceil: d.opacity,
+        })
     }
 
     /// Half the width and height of the pixels a sampled dab can paint: the tip's sampled area
@@ -785,6 +948,35 @@ pub struct StrokeRenderer {
     dual_area_left: u64,
     /// A dab was left out for want of budget.
     refused: bool,
+    /// GPU coverage mode ([`gpu_coverage`](StrokeRenderer::gpu_coverage)): the coverage tiles the
+    /// dabs touched, and those whose coverage the GPU has handed back.
+    gpu: Option<GpuTiles>,
+}
+
+/// The coverage tiles of a stroke whose coverage a GPU draws, and what is known of reading each
+/// back. Time is counted in pushes (`epoch`, the push or finish that last ran): a tile was touched
+/// at an epoch, and a read-back asked for at an epoch reflects every stamp up to it.
+#[derive(Clone, Debug, Default)]
+struct GpuTiles {
+    epoch: u64,
+    tiles: FxHashMap<(i32, i32), GpuTile>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GpuTile {
+    /// The epoch a dab last touched the tile.
+    touched: u64,
+    /// The epoch of the latest read-back asked for.
+    requested: Option<u64>,
+    /// The epoch the tile's stored coverage reflects, if any was fed.
+    have: Option<u64>,
+}
+
+impl GpuTile {
+    /// Whether the stored coverage includes every dab that touched the tile.
+    fn current(&self) -> bool {
+        self.have.is_some_and(|h| h >= self.touched)
+    }
 }
 
 /// Most dab-rectangle pixels one stroke rasterizes: past it the stroke stops painting, so a very
@@ -941,6 +1133,7 @@ impl StrokeRenderer {
                         area_left: p.area_left,
                         dual_area_left: p.dual_area_left,
                         refused: p.refused,
+                        gpu: None,
                     })
                 }
                 Some(m) => {
@@ -997,6 +1190,7 @@ impl StrokeRenderer {
             area_left: MAX_STROKE_DAB_AREA,
             dual_area_left: MAX_STROKE_DAB_AREA,
             refused: false,
+            gpu: None,
         }
     }
 
@@ -1081,6 +1275,141 @@ impl StrokeRenderer {
         self.dual_buf = duals;
     }
 
+    /// Take the coverage from a GPU: the renderer only generates dabs
+    /// ([`push_dabs`](Self::push_dabs), [`finish_dabs`](Self::finish_dabs)) and never rasterises
+    /// them. The tiles they touch ([`touched_keys`](Self::touched_keys)) come back from the GPU
+    /// ([`feed_coverage`](Self::feed_coverage)), and [`composite`](Self::composite) then writes
+    /// the stroke's pixels as it does for a CPU-drawn stroke's. Do not mix with
+    /// [`push`](Self::push).
+    pub fn gpu_coverage(mut self) -> Self {
+        self.gpu = Some(GpuTiles::default());
+        self
+    }
+
+    /// [`push`](Self::push) without rasterising: the dabs `pts` make that the stroke paints (the
+    /// ones [`push`](Self::push) would rasterise, after the clip and the area budget), for the GPU
+    /// to stamp. The coverage tiles they reach are noted as touched and the stroke's bounds grow
+    /// by their rectangles.
+    pub fn push_dabs(&mut self, pts: &[StrokePoint]) -> Vec<Dab> {
+        self.next_gpu_epoch();
+        self.generator.push(pts, &mut self.dab_buf, &mut self.dual_buf);
+        self.take_gpu_dabs()
+    }
+
+    /// [`finish`](Self::finish) without rasterising: the dabs that ending the stroke makes (a lone
+    /// first dab).
+    pub fn finish_dabs(&mut self) -> Vec<Dab> {
+        self.next_gpu_epoch();
+        self.generator.finish(&mut self.dab_buf, &mut self.dual_buf);
+        self.take_gpu_dabs()
+    }
+
+    fn take_gpu_dabs(&mut self) -> Vec<Dab> {
+        let mut dabs = std::mem::take(&mut self.dab_buf);
+        self.dual_buf.clear();
+        let mut painted = Vec::with_capacity(dabs.len());
+        for d in &dabs {
+            let rect = self.ctx.dab_rect(d, false);
+            if !admit(self.clip, &mut self.area_left, &mut self.refused, rect) {
+                continue;
+            }
+            self.cov.bounds = self.cov.bounds.union(&rect);
+            if let Some(gpu) = self.gpu.as_mut() {
+                let epoch = gpu.epoch;
+                for ty in rect.y0.div_euclid(COV_TILE)..=(rect.y1 - 1).div_euclid(COV_TILE) {
+                    for tx in rect.x0.div_euclid(COV_TILE)..=(rect.x1 - 1).div_euclid(COV_TILE) {
+                        // A touch makes whatever was fed before stale (`GpuTile::current`).
+                        gpu.tiles.entry((tx, ty)).and_modify(|t| t.touched = epoch).or_insert(GpuTile { touched: epoch, requested: None, have: None });
+                    }
+                }
+            }
+            painted.push(*d);
+        }
+        self.dabs_done += dabs.len();
+        if let Some(all) = self.all_dabs.as_mut() {
+            all.extend_from_slice(&painted);
+        }
+        dabs.clear();
+        self.dab_buf = dabs;
+        painted
+    }
+
+    fn next_gpu_epoch(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.epoch += 1;
+        }
+    }
+
+    /// Every coverage tile (keys `(x / COV_TILE, y / COV_TILE)`) a dab touched, sorted.
+    pub fn touched_keys(&self) -> Vec<(i32, i32)> {
+        let mut keys: Vec<_> = self.gpu.iter().flat_map(|g| g.tiles.keys().copied()).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// How many touched coverage tiles lack coverage that includes every dab that touched them.
+    pub fn unfed_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |g| g.tiles.values().filter(|t| !t.current()).count())
+    }
+
+    /// The coverage tiles to read back now, and the epoch to give [`feed_coverage`]
+    /// (Self::feed_coverage) with them: tiles whose coverage is not current, not already asked
+    /// for since their last touch, and untouched by the last `calm` pushes (the stroke's head is
+    /// still changing). The read-back must be recorded after the stamps of every dab pushed so
+    /// far. The tiles count as asked for from here on.
+    pub fn calm_keys(&mut self, calm: u64) -> (Vec<(i32, i32)>, u64) {
+        let Some(g) = self.gpu.as_mut() else { return (Vec::new(), 0) };
+        let epoch = g.epoch;
+        let mut out = Vec::new();
+        for (key, t) in g.tiles.iter_mut() {
+            if !t.current() && t.requested.is_none_or(|r| r < t.touched) && t.touched.saturating_add(calm) <= epoch {
+                t.requested = Some(epoch);
+                out.push(*key);
+            }
+        }
+        out.sort_unstable();
+        (out, epoch)
+    }
+
+    /// Every coverage tile whose coverage is not current, and the epoch to feed them as of: what
+    /// the end of the stroke (after [`finish_dabs`](Self::finish_dabs) and its stamps) reads back.
+    /// They count as asked for.
+    pub fn unfed_keys(&mut self) -> (Vec<(i32, i32)>, u64) {
+        let Some(g) = self.gpu.as_mut() else { return (Vec::new(), 0) };
+        let epoch = g.epoch;
+        let mut out = Vec::new();
+        for (key, t) in g.tiles.iter_mut() {
+            if !t.current() {
+                t.requested = Some(epoch);
+                out.push(*key);
+            }
+        }
+        out.sort_unstable();
+        (out, epoch)
+    }
+
+    /// Put the GPU's coverage of tile `key` (`COV_TILE`² values, row-major) in the stroke, to be
+    /// composited with the rest. `as_of` is the epoch the read-back was asked for at (from
+    /// [`calm_keys`](Self::calm_keys) or [`unfed_keys`](Self::unfed_keys)): the values reflect
+    /// the dabs up to it, so they count as the tile's coverage only if no later dab touched the
+    /// tile; otherwise the tile stays unfed and is read again once it is calm. Coverage older than
+    /// what the tile already holds is ignored.
+    pub fn feed_coverage(&mut self, key: (i32, i32), values: &[f32], as_of: u64) {
+        if values.len() != (COV_TILE * COV_TILE) as usize {
+            return;
+        }
+        if let Some(t) = self.gpu.as_mut().and_then(|g| g.tiles.get_mut(&key)) {
+            if t.have.is_some_and(|h| h > as_of) {
+                return;
+            }
+            t.have = Some(as_of);
+        }
+        let mut tile = CovTile::new();
+        tile.cov.copy_from_slice(values);
+        self.cov.tiles.insert(tile_key(key), tile);
+        self.cov.dirty.insert(key);
+    }
+
     /// See [`DabGenerator::wants_time`].
     pub fn wants_time(&self) -> bool {
         self.generator.wants_time()
@@ -1159,6 +1488,7 @@ impl StrokeRenderer {
             area_left: self.area_left,
             dual_area_left: self.dual_area_left,
             refused: self.refused,
+            gpu: None,
         };
         t.raster_pending();
         // Tiles whose coverage the tail doesn't change still composite the same: redraw them all.
