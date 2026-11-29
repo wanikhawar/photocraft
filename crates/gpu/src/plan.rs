@@ -29,14 +29,15 @@ mod types;
 
 #[cfg(test)]
 use lower::check_gradient_stops;
+pub(crate) use lower::fill_divides;
 pub use lower::{adjustment_on_gpu, adjustment_program, mode_index, stroke_widths};
 use planner::Planner;
 #[cfg(test)]
 use planner::blend_if_params;
 pub use planner::{
     F_ADD_DIFF, F_ATOP, F_BLEND_IF, F_CHANNELS, F_COVER, F_FIRST, F_GATE, F_HDR, F_KNOCKOUT, F_LAB, F_LAYER_SHAPE, F_MIX_C, F_NO_LAYER, F_OUTLINE, F_QUANT,
-    F_REL, F_STROKE_OUT, F_TEXT_GAMMA, F_VECTOR, INIT_ALPHA, INIT_COVER, INIT_INSIDE, INIT_OPAQUE, INIT_OUTLINE, INIT_RELATIVE, INIT_SCALE, INIT_VSTROKE,
-    SHAPE_MAP,
+    F_REL, F_SHAPELESS, F_STROKE_OUT, F_TEXT_GAMMA, F_VECTOR, INIT_ALPHA, INIT_COVER, INIT_INSIDE, INIT_OPAQUE, INIT_OUTLINE, INIT_RELATIVE, INIT_SCALE,
+    INIT_VSTROKE, SHAPE_MAP,
 };
 pub use types::{Checkpoint, DocCtx, FxLayer, Kernel, MapRef, MaskUse, Pass, Role, SurfaceRef, TexUse, Unsupported};
 

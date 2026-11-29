@@ -340,18 +340,386 @@ fn knockout_on_a_stroked_shape_with_a_clipped_layer_matches_the_cpu() {
     }
 }
 
+/// The CPU composites each individually blended clipped layer as an unclipped layer, so
+/// Transparency Shapes Layer off on it (the special eight's blend, the shape effects take) runs on
+/// the GPU too.
+#[test]
+fn individually_blended_clipped_layers_without_transparency_shapes_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for (blend, fill, fx) in [(BlendMode::ColorDodge, 0.6, false), (BlendMode::Normal, 1.0, true)] {
+        let mut d = doc(SampleType::U8, true);
+        d.layers.push(underlay(&d, 2));
+        let mut layers = clipped_pair(&d, clip_base(&d), 1.0);
+        let mut c = layers.remove(1);
+        c.blend = blend;
+        c.fill_opacity = fill;
+        c.advanced.transparency_shapes = false;
+        if fx {
+            let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+            shadow.distance = 4.0;
+            shadow.size = 3.0;
+            c.effects.items.push(Effect::DropShadow(shadow));
+        }
+        layers.insert(1, c);
+        d.layers.extend(layers);
+        check(&mut g, &d, &format!("individually clipped, Transparency Shapes Layer off, {blend:?}, fill {fill}, effects {fx}"));
+    }
+}
+
 /// The options that stay on the CPU still make the GPU refuse the document.
 #[test]
 fn the_remaining_advanced_blending_options_are_refused() {
     let Some(mut g) = gpu() else { return };
     let mut d = base_doc(48, 40);
     let mut l = ko_layer(&d, 3, Knockout::Deep);
-    l.advanced.transparency_shapes = false;
-    l.blend = BlendMode::ColorDodge;
+    l.effects.items.push(Effect::default_drop_shadow());
+    l.mask = Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4));
+    l.advanced.layer_mask_hides_effects = true;
     d.layers.push(l);
     let e = photocraft_gpu::render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &d, d.bounds())
-        .expect_err("the GPU must refuse a special-eight blend without transparency shapes");
-    assert!(e.to_string().contains("Transparency Shapes Layer off with a Color Dodge"), "{e}");
+        .expect_err("the GPU must refuse a mask that hides the layer's effects");
+    assert!(e.to_string().contains("Layer / Vector Mask Hides Effects"), "{e}");
+
+    // Transparency Shapes Layer off on a layer clipped to a base stays on the CPU (its behaviour
+    // there is changing separately), for effects and for the special eight.
+    for (blend, fx, what) in [(BlendMode::ColorDodge, false, "Color Dodge"), (BlendMode::Normal, true, "layer effects")] {
+        let mut d = base_doc(48, 40);
+        d.layers.push(noise_layer("base", d.pixel_format(), Rect::new(4, 4, 44, 36), 3, 0.6));
+        let mut c = noise_layer("clipped", d.pixel_format(), Rect::new(8, 8, 40, 32), 4, 0.5);
+        c.clipped = true;
+        c.blend = blend;
+        c.advanced.transparency_shapes = false;
+        if fx {
+            c.effects.items.push(Effect::default_drop_shadow());
+        }
+        d.layers.push(c);
+        let e = photocraft_gpu::render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &d, d.bounds())
+            .expect_err("the GPU must refuse a clipped layer without transparency shapes");
+        assert!(e.to_string().contains("Transparency Shapes Layer off") && e.to_string().contains("clipped layer"), "{what}: {e}");
+    }
+}
+
+/// The special eight with Transparency Shapes Layer off (the layer's own alpha joins Fill inside
+/// the blend, coverage is Opacity × masks), at every depth, with and without a mask.
+#[test]
+fn shapeless_special_blends_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let modes = [BlendMode::ColorDodge, BlendMode::LinearBurn, BlendMode::VividLight, BlendMode::LinearLight, BlendMode::HardMix];
+    // Color Dodge, Vivid Light and Hard Mix run on the GPU at 8 bits only (see
+    // `dividing_shapeless_blends_at_16_and_32_bits_stay_on_the_cpu`).
+    let combos = [(1.0, 1.0), (0.5, 1.0), (1.0, 0.5), (0.6, 0.4)];
+    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        for mode in modes {
+            if matches!(mode, BlendMode::ColorDodge | BlendMode::VividLight | BlendMode::HardMix) && depth != SampleType::U8 {
+                continue;
+            }
+            for (opacity, fill) in combos {
+                for masked in [false, true] {
+                    let mut d = doc(depth, true);
+                    d.layers.push(underlay(&d, 2));
+                    let mut l = noise_layer("shapeless", d.pixel_format(), Rect::new(6, 5, 42, 35), 3, 0.2);
+                    l.blend = mode;
+                    l.opacity = opacity;
+                    l.fill_opacity = fill;
+                    l.advanced.transparency_shapes = false;
+                    if mode == BlendMode::HardMix {
+                        // Hard Mix below 100 % Fill divides by 1 − alpha × Fill: on noise, an alpha
+                        // just under 1 turns rounding into visible differences on either compositor.
+                        // `hard_mix_shapeless_near_opaque_matches_the_cpu` pins near-opaque alpha.
+                        let (r, ch) = (Rect::new(6, 5, 42, 35), d.pixel_format().channels());
+                        let surf = l.surface_mut().unwrap();
+                        let mut px = surf.read_region(r);
+                        px.iter_mut().skip(ch - 1).step_by(ch).for_each(|a| *a = a.min(0.85));
+                        surf.write_region(r, &px);
+                    }
+                    if masked {
+                        l.mask = Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4));
+                    }
+                    d.layers.push(l);
+                    check(&mut g, &d, &format!("{mode:?} {depth:?} opacity {opacity} fill {fill} mask {masked}"));
+                }
+            }
+        }
+    }
+    // A mode outside the special eight looks the same either way.
+    let mut d = doc(SampleType::U8, true);
+    d.layers.push(underlay(&d, 2));
+    let mut l = noise_layer("multiply", d.pixel_format(), Rect::new(6, 5, 42, 35), 3, 0.2);
+    l.blend = BlendMode::Multiply;
+    l.opacity = 0.7;
+    l.fill_opacity = 0.6;
+    l.advanced.transparency_shapes = false;
+    d.layers.push(l);
+    check(&mut g, &d, "Multiply without transparency shapes");
+}
+
+/// Hard Mix without Transparency Shapes Layer around an opaque alpha at 8 bits: where source and
+/// backdrop sit on the threshold (source = 1 − backdrop), an opaque pixel at full Fill takes the
+/// binary branch and gives 1, while any lower alpha (or Fill) divides its way back to the
+/// backdrop. Half-float accumulation leaves the document to the CPU, as it does the other dividing
+/// modes (`dividing_shapeless_blends_stay_on_the_cpu_with_half_float_accumulation`).
+#[test]
+fn hard_mix_shapeless_near_opaque_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let mut half = half_float_compositor(&g);
+    // Mid-range backdrop levels, where neither side of the threshold is near a corner case.
+    let level = |x: i32, y: i32, c: i32| 64 + (x * 7 + y * 13 + c * 31) % 128;
+    let thin = {
+        let mut m = LayerMask::reveal_all();
+        m.surface = Surface::with_default(PixelFormat::GRAY8, &[254.0 / 255.0]);
+        m.density = 0.01;
+        m
+    };
+    let masks = [("none", None), ("near-opaque", Some(thin)), ("noise", Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4)))];
+    for fill in [1.0, 0.5] {
+        for opacity in [1.0, 0.7] {
+            for (mask_name, layer_mask) in &masks {
+                let what = format!("near-opaque Hard Mix, fill {fill}, opacity {opacity}, mask {mask_name}");
+                let mut d = doc(SampleType::U8, false);
+                let r = d.bounds();
+                let pixels = || (r.y0..r.y1).flat_map(move |y| (r.x0..r.x1).map(move |x| (x, y)));
+                let mut bg = Layer::raster("Background", d.pixel_format());
+                bg.locks.transparency = true;
+                bg.locks.position = true;
+                let under: Vec<f32> = pixels().flat_map(|(x, y)| [level(x, y, 0), level(x, y, 1), level(x, y, 2), 255].map(|v| v as f32 / 255.0)).collect();
+                bg.surface_mut().unwrap().write_region(r, &under);
+                d.layers.push(bg);
+                // Alpha cycles 255, 254, 253 along a row. Even rows sit on the threshold; the
+                // others are noise.
+                let mut l = Layer::raster("hard mix", d.pixel_format());
+                let source: Vec<f32> = pixels()
+                    .flat_map(|(x, y)| {
+                        let colour = |c: i32| if y % 2 == 0 { 255 - level(x, y, c) } else { (x * 53 + y * 29 + c * 97) % 256 };
+                        [colour(0), colour(1), colour(2), 255 - x % 3].map(|v| v as f32 / 255.0)
+                    })
+                    .collect();
+                l.surface_mut().unwrap().write_region(r, &source);
+                l.blend = BlendMode::HardMix;
+                l.fill_opacity = fill;
+                l.opacity = opacity;
+                l.advanced.transparency_shapes = false;
+                l.mask = layer_mask.clone();
+                d.layers.push(l);
+                let cpu = photocraft_compose::render(&d, r);
+                for ((x, y), (out, back)) in pixels().zip(cpu.px.iter().zip(under.as_chunks::<4>().0)) {
+                    if y % 2 != 0 {
+                        continue;
+                    }
+                    let moved = out[0] - back[0];
+                    if fill >= 1.0 && x % 3 == 0 {
+                        assert!(moved > 4.0 / 255.0, "{what}: an opaque pixel at ({x},{y}) goes to 1: {moved}");
+                    } else {
+                        assert!(moved.abs() < 1.0 / 255.0, "{what}: the pixel at ({x},{y}) keeps the backdrop: {moved}");
+                    }
+                }
+                check(&mut g, &d, &what);
+                let e = photocraft_gpu::render_to_vec_stats(&mut half, &g.device, &g.queue, &d, r)
+                    .expect_err("half-float accumulation must refuse Hard Mix without transparency shapes");
+                assert!(e.to_string().contains("Hard Mix"), "{what}: {e}");
+                assert!(half.supports(&d).is_err(), "{what}");
+            }
+        }
+    }
+}
+
+/// Half floats can't keep a near-opaque alpha, and the Fill formulas of Color Burn, Color Dodge,
+/// Vivid Light and Hard Mix divide by a quantity that reaches 0 at full Fill × alpha: a 16/32-bit
+/// document stays on the CPU.
+#[test]
+fn dividing_shapeless_blends_at_16_and_32_bits_stay_on_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    // `edge` is a backdrop level near 0 or 1; `near` is an alpha a half float rounds to 1.
+    for (depth, edge, near) in [(SampleType::U16, 8.0 / 65535.0, 1.0 - 12.0 / 65535.0), (SampleType::F32, 2f32.powi(-13), 1.0 - 2f32.powi(-12))] {
+        for (mode, back, colour) in
+            [(BlendMode::ColorDodge, edge, 1.0), (BlendMode::VividLight, edge, 1.0), (BlendMode::ColorBurn, 1.0 - edge, 0.0), (BlendMode::HardMix, 0.25, 0.75)]
+        {
+            let mut d = doc(depth, false);
+            let mut under = Layer::raster("under", d.pixel_format());
+            under.surface_mut().unwrap().fill_rect(d.bounds(), &[back, back, back, 1.0]);
+            // Opaque on the left, near-opaque on the right.
+            let mut l = Layer::raster("shapeless", d.pixel_format());
+            l.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 24, 40), &[colour, colour, colour, 1.0]);
+            l.surface_mut().unwrap().fill_rect(Rect::new(24, 0, 48, 40), &[colour, colour, colour, near]);
+            l.blend = mode;
+            l.advanced.transparency_shapes = false;
+            d.layers.extend([under, l]);
+            let cpu = photocraft_compose::render(&d, d.bounds());
+            let (opaque, nearly) = (cpu.px[0][0], cpu.px[47][0]);
+            assert!((opaque - nearly).abs() > 0.25, "{mode:?} {depth:?}: opaque {opaque}, near-opaque {nearly}");
+            let e = photocraft_gpu::render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &d, d.bounds())
+                .expect_err("the GPU must refuse a dividing blend without transparency shapes at 16/32 bits");
+            assert!(e.to_string().contains(mode.label()), "{mode:?} {depth:?}: {e}");
+            let e = g.comp.supports(&d).expect_err("supports() agrees");
+            assert!(e.to_string().contains(mode.label()), "{mode:?} {depth:?}: {e}");
+        }
+    }
+}
+
+/// Half-float accumulation slots lose alpha precision at any depth, so the other modes that divide
+/// by it stay on the CPU there too.
+#[test]
+fn dividing_shapeless_blends_stay_on_the_cpu_with_half_float_accumulation() {
+    let Some(g) = gpu() else { return };
+    let mut half = half_float_compositor(&g);
+    for mode in [BlendMode::ColorDodge, BlendMode::VividLight, BlendMode::ColorBurn] {
+        let mut d = doc(SampleType::U8, true);
+        d.layers.push(underlay(&d, 2));
+        let mut l = noise_layer("shapeless", d.pixel_format(), Rect::new(6, 5, 42, 35), 3, 0.2);
+        l.blend = mode;
+        l.advanced.transparency_shapes = false;
+        d.layers.push(l);
+        let e = photocraft_gpu::render_to_vec_stats(&mut half, &g.device, &g.queue, &d, d.bounds())
+            .expect_err("half-float accumulation must refuse a dividing blend without transparency shapes");
+        assert!(e.to_string().contains(mode.label()), "{mode:?}: {e}");
+        let e = half.supports(&d).expect_err("supports() agrees");
+        assert!(e.to_string().contains(mode.label()), "{mode:?}: {e}");
+    }
+}
+
+#[test]
+fn shapeless_special_blends_in_groups_and_clipping_groups_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for (opacity, fill) in [(1.0, 1.0), (0.6, 0.4)] {
+        // A shapeless layer inside the group.
+        for pass in [false, true] {
+            let mut d = doc(SampleType::U8, true);
+            d.layers.push(underlay(&d, 2));
+            let mut inner = noise_layer("inner", d.pixel_format(), Rect::new(4, 4, 44, 36), 5, 0.3);
+            inner.blend = BlendMode::VividLight;
+            inner.opacity = opacity;
+            inner.fill_opacity = fill;
+            inner.advanced.transparency_shapes = false;
+            let below = noise_layer("below", d.pixel_format(), Rect::new(0, 0, 30, 30), 6, 0.5);
+            d.layers.push(group("group", pass, vec![below, inner]));
+            check(&mut g, &d, &format!("inside a group, pass-through {pass}, opacity {opacity}, fill {fill}"));
+        }
+        // A shapeless group; its own blend mode makes it isolated.
+        let mut d = doc(SampleType::U8, true);
+        d.layers.push(underlay(&d, 2));
+        let inner = noise_layer("inner", d.pixel_format(), Rect::new(4, 4, 44, 36), 5, 0.3);
+        let mut grp = group("group", false, vec![inner]);
+        grp.blend = BlendMode::ColorDodge;
+        grp.opacity = opacity;
+        grp.fill_opacity = fill;
+        grp.advanced.transparency_shapes = false;
+        grp.mask = Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4));
+        d.layers.push(grp);
+        check(&mut g, &d, &format!("shapeless group, opacity {opacity}, fill {fill}"));
+    }
+    // A shapeless base with layers clipped to it: the clips composite onto the base's content,
+    // which the mask then splits.
+    for masked in [false, true] {
+        for (opacity, fill) in [(1.0, 1.0), (0.6, 0.4)] {
+            let mut d = doc(SampleType::U8, true);
+            d.layers.push(underlay(&d, 2));
+            let mut base = noise_layer("base", d.pixel_format(), Rect::new(4, 4, 44, 36), 3, 0.4);
+            base.blend = BlendMode::LinearBurn;
+            base.opacity = opacity;
+            base.fill_opacity = fill;
+            base.advanced.transparency_shapes = false;
+            if masked {
+                base.mask = Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4));
+            }
+            let mut c1 = noise_layer("clipped 1", d.pixel_format(), Rect::new(8, 8, 44, 34), 7, 0.5);
+            c1.clipped = true;
+            c1.opacity = 0.7;
+            let mut c2 = noise_layer("clipped 2", d.pixel_format(), Rect::new(2, 10, 38, 30), 8, 0.4);
+            c2.clipped = true;
+            c2.blend = BlendMode::Multiply;
+            d.layers.extend([base, c1, c2]);
+            check(&mut g, &d, &format!("shapeless base with clips, mask {masked}, opacity {opacity}, fill {fill}"));
+        }
+    }
+    // With a knockout too.
+    for knockout in KNOCKOUTS {
+        let mut d = doc(SampleType::U8, true);
+        d.layers.push(underlay(&d, 2));
+        let mut l = ko_layer(&d, 3, knockout);
+        l.blend = BlendMode::ColorDodge;
+        l.opacity = 0.8;
+        l.fill_opacity = 0.5;
+        l.advanced.transparency_shapes = false;
+        d.layers.push(l);
+        run(&mut g, &d, "shapeless special blend with a knockout", knockout);
+    }
+}
+
+/// Transparency Shapes Layer off with effects: the effects take the whole layer as their shape
+/// and the layer's own transparency acts like fill opacity within it.
+#[test]
+fn shapeless_effects_match_the_cpu() {
+    use photocraft_doc::{FxCommon, FxPaint, Glow, GlowSource, GlowTechnique, StrokeFx, StrokePosition};
+    let Some(mut g) = gpu() else { return };
+    let glow = |source| Glow {
+        common: FxCommon::new(BlendMode::Screen, 0.8),
+        paint: FxPaint::Color(Color::rgb(1.0, 0.9, 0.2)),
+        technique: GlowTechnique::Softer,
+        spread: 0.1,
+        size: 5.0,
+        contour: photocraft_doc::Contour::Linear,
+        anti_alias: false,
+        range: 0.5,
+        jitter: 0.0,
+        noise: 0.0,
+        source,
+    };
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    shadow.distance = 4.0;
+    shadow.size = 3.0;
+    let stroke = |position| {
+        Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 0.9),
+            size: 3.0,
+            position,
+            paint: FxPaint::Color(Color::rgb(0.1, 0.7, 0.3)),
+            overprint: false,
+        })
+    };
+    let cases: Vec<(&str, Vec<Effect>)> = vec![
+        ("drop shadow", vec![Effect::DropShadow(shadow)]),
+        ("outer glow", vec![Effect::OuterGlow(glow(GlowSource::Edge))]),
+        ("inner glow", vec![Effect::InnerGlow(glow(GlowSource::Edge))]),
+        ("outside stroke", vec![stroke(StrokePosition::Outside)]),
+        ("inside stroke", vec![stroke(StrokePosition::Inside)]),
+        ("color overlay", vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 0.7), color: Color::rgb(0.9, 0.2, 0.3) }]),
+        (
+            "overlay and glow",
+            vec![
+                Effect::ColorOverlay { common: FxCommon::new(BlendMode::Multiply, 0.8), color: Color::rgb(0.9, 0.5, 0.3) },
+                Effect::OuterGlow(glow(GlowSource::Edge)),
+            ],
+        ),
+    ];
+    for (name, items) in cases {
+        for (opacity, fill, masked) in [(1.0, 1.0, false), (0.7, 0.5, false), (1.0, 0.4, true)] {
+            for blend in [BlendMode::Normal, BlendMode::Multiply] {
+                let mut d = doc(SampleType::U8, true);
+                d.layers.push(underlay(&d, 2));
+                let mut l = noise_layer("fx", d.pixel_format(), Rect::new(8, 7, 40, 33), 3, 0.3);
+                l.effects.items.clone_from(&items);
+                l.advanced.transparency_shapes = false;
+                l.blend = blend;
+                l.opacity = opacity;
+                l.fill_opacity = fill;
+                if masked {
+                    l.mask = Some(mask(Rect::new(0, 0, 48, 40), 9, 0.4));
+                }
+                d.layers.push(l);
+                check(&mut g, &d, &format!("{name}, {blend:?}, opacity {opacity}, fill {fill}, mask {masked}"));
+            }
+        }
+    }
+    // The layer's clipping group joins the content the effects take their colour from.
+    let mut d = doc(SampleType::U8, true);
+    d.layers.push(underlay(&d, 2));
+    let mut base = noise_layer("base", d.pixel_format(), Rect::new(8, 7, 40, 33), 3, 0.3);
+    base.effects.items.push(Effect::default_drop_shadow());
+    base.advanced.transparency_shapes = false;
+    base.fill_opacity = 0.6;
+    let mut c = noise_layer("clipped", d.pixel_format(), Rect::new(10, 9, 36, 30), 4, 0.5);
+    c.clipped = true;
+    d.layers.extend([base, c]);
+    check(&mut g, &d, "shapeless effects with a clipped layer");
 }
 
 #[test]
