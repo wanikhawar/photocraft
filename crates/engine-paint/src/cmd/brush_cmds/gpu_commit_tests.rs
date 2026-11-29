@@ -225,3 +225,31 @@ fn a_feed_older_than_a_touch_does_not_count() {
     feed(&mut gpu, &cpu, &now, late);
     assert!(gpu.unfed_keys().0.is_empty(), "a read-back as of after it makes it current");
 }
+
+/// A smoothed GPU stroke's tail is what ending it makes, as a preview: it touches no coverage tile
+/// and grows no coverage bounds (so no read-back is ever asked for it), and the `redraw` rectangle
+/// holds it. `finish_dabs` then makes the same dabs for real.
+#[test]
+fn a_smoothed_gpu_strokes_tail_is_what_finishing_makes_and_touches_nothing() {
+    // The smoothing tail is there only with `catchUpOnEnd`.
+    let mut p = brush(json!({"smoothing": 0.7, "brush": {"size": 22, "hardness": 0.3, "flow": 0.6, "smoothing": {"catchUpOnEnd": true}}}));
+    let s = scene(8, &|_| ());
+    p["points"] = json!([PTS[0]]);
+    let (mut gpu, _) = LiveStroke::begin_gpu(&s, "paint.stroke", &p).unwrap();
+    for c in PTS[1..].chunks(2) {
+        gpu.push_dabs(&points(c)).unwrap();
+    }
+    let (touched, bounds) = (gpu.touched_keys(), gpu.renderer.bounds());
+    let (tail, redraw) = gpu.tail_dabs();
+    assert!(!tail.is_empty(), "a smoothed stroke lags its pen");
+    assert_eq!((gpu.touched_keys(), gpu.renderer.bounds()), (touched, bounds), "the preview tail changes nothing of the stroke");
+    assert!(tail.iter().all(|d| d.rect.intersect(&redraw) == d.rect), "the redraw rectangle holds the tail");
+    // The pen goes back across the stroke: the tail moves, and its redraw also covers the old one.
+    gpu.push_dabs(&points(&[[4.0, 4.0, 1.0]])).unwrap();
+    let (newest, next) = gpu.tail_dabs();
+    let area = newest.iter().fold(Rect::EMPTY, |r, d| r.union(&d.rect));
+    assert!(tail.iter().any(|d| d.rect.intersect(&area) != d.rect), "part of the old tail is outside the new one");
+    assert!(tail.iter().all(|d| d.rect.intersect(&next) == d.rect), "the old tail is redrawn too");
+    let finish = gpu.finish_dabs();
+    assert_eq!(newest.iter().map(|d| d.rect).collect::<Vec<_>>(), finish.iter().map(|d| d.rect).collect::<Vec<_>>(), "finishing makes the tail's dabs");
+}

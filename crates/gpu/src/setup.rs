@@ -174,6 +174,7 @@ impl Compositor {
             timer: None,
             external: HashMap::new(),
             stamper: None,
+            tails: HashMap::new(),
         }
         .with_texture_limit(device_max)
     }
@@ -200,6 +201,7 @@ impl Compositor {
         self.pool.clear();
         self.residents.clear();
         self.external.clear();
+        self.tails.clear();
         self.fx.clear();
         self.temps.clear();
         self.prefix.clear();
@@ -450,6 +452,8 @@ impl Compositor {
         self.fx.retain(|_, e| e.doc != doc);
         self.patterns.retain(|_, p| p.doc != doc);
         self.external.retain(|_, e| e.doc != doc);
+        let external = &self.external;
+        self.tails.retain(|layer, _| external.contains_key(layer));
         self.prefix.forget(doc);
     }
 

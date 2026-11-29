@@ -855,9 +855,9 @@ mod navigator_gpu_tests;
 #[cfg(test)]
 mod color_picker_drag_tests;
 #[cfg(test)]
-mod overlay_gpu_tests;
-#[cfg(test)]
 mod gpu_commit_tests;
+#[cfg(test)]
+mod overlay_gpu_tests;
 
 #[cfg(test)]
 mod color_swatch_tests;

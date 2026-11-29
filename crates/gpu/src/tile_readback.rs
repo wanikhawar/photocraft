@@ -7,9 +7,9 @@
 //! bytes) and starts mapping it; [`MaskReadback::poll`] returns the tiles of the requests that
 //! finished, in the order they were requested, converting R16F to `f32`. At most
 //! [`MAX_IN_FLIGHT`] requests are out at once and as many idle buffers are kept for reuse
-//! (each at most 4 MiB, 32 MiB together), so a stroke's read-back memory stays bounded. The
-//! handle is shared (`Clone`): one thread may request while another polls, but only one thread
-//! polls at a time.
+//! (each at most 4 MiB, 32 MiB together), so a stroke's read-back memory stays bounded (the end
+//! of a stroke asks for all it has left with [`MaskReadback::request_all`]). The handle is shared
+//! (`Clone`): one thread may request while another polls, but only one thread polls at a time.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -98,12 +98,43 @@ impl MaskReadback {
         keys: &[(i32, i32)],
         tag: u64,
     ) -> Result<usize, Unsupported> {
+        self.request_limited((comp, device, queue), layer, keys, tag, true)
+    }
+
+    /// [`request`](Self::request) for every key, whatever is in flight: the end of a stroke needs
+    /// all its tiles and has nothing else to wait on. Requests beyond [`MAX_IN_FLIGHT`] are made
+    /// for it (at most [`MAX_TILES_PER_BUFFER`] tiles each, in a buffer rounded up to a power of
+    /// two of at least 16 tiles), so the memory this takes is bounded by the tiles asked for.
+    pub fn request_all(
+        &self,
+        comp: &Compositor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer: LayerId,
+        keys: &[(i32, i32)],
+        tag: u64,
+    ) -> Result<(), Unsupported> {
+        for chunk in keys.chunks(MAX_TILES_PER_BUFFER) {
+            self.request_limited((comp, device, queue), layer, chunk, tag, false)?;
+        }
+        Ok(())
+    }
+
+    fn request_limited(
+        &self,
+        gpu: (&Compositor, &wgpu::Device, &wgpu::Queue),
+        layer: LayerId,
+        keys: &[(i32, i32)],
+        tag: u64,
+        capped: bool,
+    ) -> Result<usize, Unsupported> {
+        let (comp, device, queue) = gpu;
         if !comp.has_external_mask(layer) {
             return Err(Unsupported("the layer has no external mask to read back".into()));
         }
         let mut state = self.state();
         let take = keys.len().min(MAX_TILES_PER_BUFFER);
-        if take == 0 || state.flights.len() >= MAX_IN_FLIGHT {
+        if take == 0 || (capped && state.flights.len() >= MAX_IN_FLIGHT) {
             return Ok(0);
         }
         let cells = comp.external_mask_cells(layer);
