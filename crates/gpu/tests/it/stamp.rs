@@ -474,6 +474,15 @@ fn the_readback_pool_keeps_a_bounded_number_of_bytes() {
         let bound = (MAX_IN_FLIGHT * MAX_TILES_PER_BUFFER) as u64 * 64 * 256;
         assert!(readback.staging_bytes() <= bound, "after {n} tiles: {} bytes held", readback.staging_bytes());
     }
+    // A small idle buffer no large request can use does not add to a full queue's.
+    let readback = MaskReadback::new();
+    read_back(&g, &readback, layer, &[(1, 1)], 1);
+    let wanted: Vec<(i32, i32)> = keys.iter().copied().cycle().take(MAX_TILES_PER_BUFFER).collect();
+    for tag in 0..MAX_IN_FLIGHT {
+        assert_eq!(readback.request(&g.comp, &g.device, &g.queue, layer, &wanted, tag as u64), Ok(MAX_TILES_PER_BUFFER));
+    }
+    let bound = (MAX_IN_FLIGHT * MAX_TILES_PER_BUFFER) as u64 * 64 * 256;
+    assert!(readback.staging_bytes() <= bound, "with a full queue: {} bytes held", readback.staging_bytes());
 }
 
 /// A lost mask is an error, not tiles of zeros; and a layer's ordinary mask is not an external
@@ -536,6 +545,38 @@ fn an_external_mask_past_the_budget_is_refused_whole() {
     assert!(g.comp.resident_bytes() <= budget);
 }
 
+/// The pages the last render used make room for the stroke's mask like any other.
+#[test]
+fn a_stamp_after_a_render_can_take_the_whole_budget() {
+    let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut g) = gpu() else { return };
+    let (doc, layer) = document(1.0);
+    photocraft_gpu::render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).expect("renders");
+    assert!(g.comp.resident_bytes() > 0, "the render left pages resident");
+    g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), Some(MaskPrecision::Half));
+    // Room for one 256-px R16F cell and nothing else.
+    let budget = 256 * 256 * 2;
+    g.comp.set_resident_budget(budget);
+    let stamped = try_stamp(&mut g, layer, &[dab_at(100.0, 100.0, 10.0)]);
+    assert!(stamped.is_ok(), "{stamped:?}");
+    assert!(g.comp.resident_bytes() <= budget);
+}
+
+/// An edge the mask's tile rounding cannot reach is refused, not cut off.
+#[test]
+fn a_dab_at_the_edge_of_the_coordinates_is_refused() {
+    let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut g) = gpu() else { return };
+    let (doc, layer) = document(1.0);
+    g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
+    for rect in [Rect::new(i32::MAX - 20, 0, i32::MAX, 20), Rect::new(0, i32::MAX - 20, 20, i32::MAX)] {
+        let dab = GpuDab { rect, ..dab_at(100.0, 100.0, 10.0) };
+        let refused = try_stamp(&mut g, layer, &[dab]);
+        assert!(refused.is_err(), "{rect:?}: {refused:?}");
+        assert!(g.comp.external_mask_cells(layer).is_empty());
+    }
+}
+
 #[test]
 fn a_failed_mask_cell_allocation_is_refused_and_leaves_no_cell() {
     let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -591,9 +632,16 @@ fn a_live_external_mask_keeps_the_composite_below_it_cached() {
     g.comp.begin_external_mask(&g.device, doc.id, layer, doc.bounds(), None);
     stamp(&mut g, layer, &every_cell());
     let render = |g: &mut Gpu| photocraft_gpu::render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).expect("renders");
-    let (first, _) = render(&mut g);
     render(&mut g);
-    let (third, stats) = render(&mut g);
+    render(&mut g);
+    let (before, _) = render(&mut g);
+    // A dab where nothing was stamped shows over the reused composite.
+    stamp(&mut g, layer, &[dab_at(200.0, 200.0, 10.0)]);
+    let (reused, stats) = render(&mut g);
     assert!(stats.prefix_hits > 0, "{stats:?}");
-    assert_eq!(third, first);
+    let at = (200 * W + 200) as usize;
+    assert_ne!(reused[at], before[at], "the new dab did not show");
+    g.comp.reset_cache();
+    let (fresh, _) = render(&mut g);
+    assert_eq!(reused, fresh);
 }
