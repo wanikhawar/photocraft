@@ -1339,6 +1339,34 @@ fn droplet_runs_an_action_on_files() {
 }
 
 #[test]
+fn droplet_save_and_close_rejects_output_folder() {
+    let d = tmp("droplet-save-and-close-output");
+    let input = d.join("a.png");
+    write_png(&input, 8, 4, 3);
+    let before = std::fs::read(&input).unwrap();
+    let droplet = d.join("rot.pcdroplet");
+    std::fs::write(
+        &droplet,
+        json!({
+            "photocraftDroplet": 1,
+            "name": "rot",
+            "action": {"steps": [["image.imageRotation.90cw", {}]]},
+            "options": {"destination": "saveAndClose"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out_dir = d.join("out");
+    let result = bin().arg("droplet").arg(&droplet).arg(&input).arg("--out").arg(&out_dir).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "expected failure: {stderr}");
+    assert!(stderr.contains("Save and Close") && stderr.contains("--out"), "{stderr}");
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    assert!(!out_dir.exists());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
 fn tiff_output_is_flat_unless_tiff_layers_is_given() {
     let d = tmp("tiff-layers");
     let layer_count = |path: &std::path::Path| -> usize {

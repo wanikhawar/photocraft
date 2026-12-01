@@ -458,6 +458,9 @@ fn run_droplet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(value)) if matches!(value.as_str(), "none" | "folder" | "saveAndClose") => value.as_str(),
         Some(_) => return Err(bad(cmd, "the droplet's \"destination\" must be \"none\", \"folder\" or \"saveAndClose\"")),
     };
+    if destination == "saveAndClose" && p.get("output").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "Save and Close writes inputs in place. Omit --out or the API \"output\" parameter."));
+    }
     // A droplet saved before Include All Subfolders existed has no key and lists a folder's own images.
     let include_subfolders = match opts.get("includeSubfolders") {
         None | Some(Value::Null) => false,
@@ -504,7 +507,7 @@ fn run_droplet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut bp = json!({"steps": steps, "input": inputs, "format": opts.get("format").cloned().unwrap_or(json!("same"))});
     let output = if destination == "saveAndClose" {
         // Batch's Save and Close (#13659) writes each source over itself in its own format and
-        // takes no output folder: neither the stored `output` nor a call-site one is passed on.
+        // ignores any stored output folder.
         bp["destination"] = json!("saveAndClose");
         Value::Null
     } else {
@@ -831,7 +834,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "file.automate.runDroplet",
             "Run Droplet",
             &[],
-            r##"{"droplet":path,"input":[files or folders],"output":folder? (default: droplet's, else <input folder>/droplet-output)} → {files, errors} (an input whose output name was already written in the run goes to errors; the droplet's stored "destination" (#13711): folder and a stored or absent output write copies there as before, saveAndClose overwrites each input in its own format and takes no output, none opens each input in the running app, keeps it changed and writes nothing - refused in a headless session, where no app stays open; a folder gives its own images, or with the droplet's includeSubfolders also its subfolders' depth first, written flat into output, a later one replacing an earlier one of the same name)"##,
+            r##"{"droplet":path,"input":[files or folders],"output":folder? (default: droplet's, else <input folder>/droplet-output)} → {files, errors} (an input whose output name was already written in the run goes to errors; the droplet's stored "destination" (#13711): folder and a stored or absent output write copies there as before, saveAndClose overwrites each input in its own format and rejects an explicit non-null output, none opens each input in the running app, keeps it changed and writes nothing - refused in a headless session, where no app stays open; a folder gives its own images, or with the droplet's includeSubfolders also its subfolders' depth first, written flat into output, a later one replacing an earlier one of the same name)"##,
             native,
             run_droplet
         ),

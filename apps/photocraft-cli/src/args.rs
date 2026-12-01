@@ -254,7 +254,7 @@ pub(crate) struct DropletArgs {
     /// Images and folders to run it on
     #[arg(value_name = "FILE-OR-DIR", required = true)]
     pub(crate) inputs: Vec<String>,
-    /// The folder to write the results to
+    /// The folder to write the results to. Omit for Save and Close, which writes inputs in place
     #[arg(long, value_name = "DIR")]
     pub(crate) out: Option<String>,
 }
