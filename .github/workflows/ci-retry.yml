@@ -1,0 +1,383 @@
+name: CI retry (failed parts only)
+
+# Fork-only (wanikhawar/photocraft). After a ci.yml run fails and the fix is pushed, this runs only
+# what failed in that run against the fixed ref: the failed tests (by exact nextest id), the lint
+# steps that failed or were skipped behind the failure, the doctests, panic_hunt, the web build or
+# the without-heif test, per OS. Point it at a failed ci-retry.yml run to retry again.
+#
+#   gh workflow run ci-retry.yml -R wanikhawar/photocraft --ref main -f ref=<branch> -f failed_run=<run id>
+#
+# When a failure can't be narrowed (a test build that did not compile, a timed-out shard, a failed
+# setup job), the plan job fails and says so: run the full ci.yml then. A green retry covers only
+# what failed before; the PR's own CI still runs everything.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit to test (the fixed one)"
+        required: true
+      failed_run:
+        description: "Id of the failed ci.yml or ci-retry.yml run"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+run-name: "CI retry of ${{ inputs.failed_run }} on ${{ inputs.ref }}"
+
+jobs:
+  plan:
+    name: plan retry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ inputs.failed_run }}
+        shell: python3 {0}
+        run: |
+          import json, os, re, sys, urllib.request
+
+          repo, run_id = os.environ["REPO"], os.environ["RUN"]
+          if not run_id.isdigit():
+              print(f"::error::failed_run must be a run id, got {run_id!r}")
+              sys.exit(1)
+
+          class NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+              # A job log redirects to blob storage, which rejects GitHub's Authorization header.
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new is not None:
+                      new.remove_header("Authorization")
+                  return new
+
+          opener = urllib.request.build_opener(NoAuthRedirect)
+
+          def api(path, raw=False):
+              req = urllib.request.Request(f"https://api.github.com/{path}", headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with opener.open(req, timeout=120) as r:
+                  body = r.read().decode("utf-8", "replace")
+              return body if raw else json.loads(body)
+
+          def die(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          run = api(f"repos/{repo}/actions/runs/{run_id}")
+          workflow = run["path"].split("@")[0].rsplit("/", 1)[-1]
+          if workflow not in ("ci.yml", "ci-retry.yml"):
+              die(f"run {run_id} is a {workflow} run, not ci.yml or ci-retry.yml")
+          if run["status"] != "completed":
+              die(f"run {run_id} has not finished ({run['status']})")
+
+          jobs, page = [], 1
+          while True:
+              batch = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}")["jobs"]
+              jobs += batch
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          ansi = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+          stamp = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+          failed_test = re.compile(r"^\s+(?:FAIL|TIMEOUT|SIG[A-Z]+|LEAK-FAIL|ABORT)\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+          step_fail = re.compile(r"^\s+FAIL\s+([\w-]+):")
+          step_skip = re.compile(r"^\s+skip\s+([\w-]+)\s*$")
+
+          def read_log(job):
+              lines = api(f"repos/{repo}/actions/jobs/{job['id']}/logs", raw=True).splitlines()
+              return [stamp.sub("", ansi.sub("", l)) for l in lines]
+
+          def summary(lines):
+              """xtask ci's step results: failed and skipped step names, None without a summary."""
+              fails, skips, seen = set(), set(), False
+              for l in lines:
+                  if "CI summary:" in l:
+                      seen = True
+                  elif seen and (m := step_fail.match(l)):
+                      fails.add(m.group(1))
+                  elif seen and (m := step_skip.match(l)):
+                      skips.add(m.group(1))
+              return (fails, skips) if seen else None
+
+          OS = {"gate": ("linux", "ubuntu-24.04"), "windows": ("windows", "windows-latest")}
+          want = {os_: {"lint": set(), "lint_all": False, "tests": set(), "panic_hunt": False, "doctest": False} for os_, _ in OS.values()}
+          web = heif = False
+          unhandled = []
+
+          for job in jobs:
+              if job["conclusion"] in ("success", "skipped", "neutral", None):
+                  continue
+              name = job["name"]
+              m = re.match(r"^(gate|windows) / (lint|build|test \d+/\d+|gate|select legs)", name)
+              if name == "web build and wasm size gate":
+                  web = True
+                  continue
+              if name == "test (without heif)":
+                  heif = True
+                  continue
+              if not m:
+                  unhandled.append(f"{name}: not a part this workflow can rerun")
+                  continue
+              part = m.group(2)
+              if part == "gate":
+                  continue  # the gate's result job: fails when any leg failed
+              if part == "select legs":
+                  unhandled.append(name)
+                  continue
+              os_ = OS[m.group(1)][0]
+              lines = read_log(job)
+              s = summary(lines)
+              if part == "lint":
+                  if s and s[0]:
+                      want[os_]["lint"] |= s[0] | s[1]
+                  else:
+                      want[os_]["lint_all"] = True
+              elif part == "build":
+                  if s and "doctest" in s[0]:
+                      want[os_]["doctest"] = True
+                  else:
+                      unhandled.append(f"{name}: the test build failed; nothing ran after it")
+              else:
+                  if not s or not s[0]:
+                      unhandled.append(f"{name}: no xtask CI summary (timeout, crash or setup failure)")
+                      continue
+                  fails, skips = s
+                  if "test" in fails:
+                      found = {(b, t) for l in lines if (mm := failed_test.match(l)) for b, t in [mm.groups()] if not b.endswith("::panic_hunt")}
+                      if not found:
+                          unhandled.append(f"{name}: the test step failed but no failed test was listed")
+                          continue
+                      want[os_]["tests"] |= found
+                  if "panic_hunt" in fails | skips:
+                      want[os_]["panic_hunt"] = True
+                  other = (fails | skips) - {"test", "panic_hunt"}
+                  if other:
+                      unhandled.append(f"{name}: steps {sorted(other)}")
+
+          if unhandled:
+              die("can't narrow this run's failures; run the full ci.yml instead. " + "; ".join(unhandled))
+
+          include = []
+          for key, (os_, runner) in OS.items():
+              w = want[os_]
+              if w["lint_all"] or w["lint"]:
+                  include.append({"name": f"{key} / lint ({runner})", "os": runner, "kind": "lint",
+                                  "steps": "ALL" if w["lint_all"] else " ".join(sorted(w["lint"]))})
+              if w["doctest"]:
+                  include.append({"name": f"{key} / build ({runner})", "os": runner, "kind": "doctest"})
+              if w["tests"] or w["panic_hunt"]:
+                  tests = sorted(w["tests"])
+                  include.append({"name": f"{key} / test 1/1 ({runner})", "os": runner, "kind": "tests",
+                                  "filter": " | ".join(f"(binary_id(={b}) & test(={t}))" for b, t in tests),
+                                  "packages": " ".join(sorted({b.split("::")[0] for b, _ in tests})),
+                                  "panic_hunt": w["panic_hunt"]})
+          if web:
+              include.append({"name": "web build and wasm size gate", "os": "ubuntu-latest", "kind": "web"})
+          if heif:
+              include.append({"name": "test (without heif)", "os": "ubuntu-24.04", "kind": "heif"})
+          if not include:
+              die(f"run {run_id} has no failed part to rerun")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### Retrying the failed parts of run {run_id}\n\n")
+              for e in include:
+                  f.write(f"- **{e['name']}**")
+                  if e["kind"] == "lint":
+                      f.write(f": steps `{e['steps']}`")
+                  if e["kind"] == "tests":
+                      n = e["filter"].count("binary_id(")
+                      f.write(f": {n} failed test(s)" + (", panic_hunt" if e["panic_hunt"] else ""))
+                  f.write("\n")
+              for os_, _ in OS.values():
+                  for b, t in sorted(want[os_]["tests"]):
+                      f.write(f"  - {os_}: `{b}` `{t}`\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": include}) + "\n")
+
+  retry:
+    needs: plan
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Commit under test
+        shell: bash
+        run: echo "::notice::Retrying run ${{ inputs.failed_run }}'s failed parts on $(git rev-parse HEAD)"
+
+      # The gate's own setup action, with ci.yml's gate inputs (Linux and Windows envs side by side).
+      - name: Setup
+        if: matrix.kind != 'web'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          packages: >-
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+            libgtk-3-dev mesa-vulkan-drivers libvulkan1
+          targets: ${{ runner.os == 'Linux' && 'wasm32-unknown-unknown' || '' }}
+          tools: cargo-nextest@0.9.150
+          dev-debug: "0"
+          cache-version: v2
+          cache-job: ci-retry-${{ matrix.kind }}
+          cache-save: true
+          writes: true
+          linux-env: |
+            PHOTOCRAFT_NO_PRINT=1
+            LPDEST=photocraft-no-such-printer
+            CARGO_PROFILE_TEST_STRIP=symbols
+            PHOTOCRAFT_CORPUS_TESTS=1
+            RAYON_NUM_THREADS=4
+          windows-env: |
+            PHOTOCRAFT_NO_PRINT=1
+            LPDEST=photocraft-no-such-printer
+            CARGO_TARGET_DIR=D:\t
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/OPT:NOICF -Clink-arg=/DEBUG:NONE
+
+      # Each step runs even when an earlier one failed, so the retry reports every failure, and
+      # prints xtask's `CI summary:` lines so a failed retry can itself be retried.
+      - name: Lint
+        if: matrix.kind == 'lint'
+        shell: bash
+        env:
+          STEPS: ${{ matrix.steps }}
+        run: |
+          if [ "$STEPS" = ALL ]; then
+            if [ "$RUNNER_OS" = Windows ]; then
+              cargo xtask ci clippy
+            else
+              python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && cargo xtask ci lint
+            fi
+            exit
+          fi
+          status=0
+          for step in $STEPS; do
+            cargo xtask ci "$step" || status=1
+          done
+          exit $status
+
+      - name: Doctests
+        if: matrix.kind == 'doctest'
+        shell: bash
+        run: cargo xtask ci doctest
+
+      - name: Failed tests and panic_hunt
+        if: matrix.kind == 'tests'
+        shell: bash
+        env:
+          FILTER: ${{ matrix.filter }}
+          PACKAGES: ${{ matrix.packages }}
+          PANIC_HUNT: ${{ matrix.panic_hunt }}
+        run: |
+          # The gate builds with `--features heif` (each member that has it) and, on Linux, the
+          # corpus tests of photocraft-io and photocraft-engine.
+          features() {
+            cargo metadata --format-version 1 --locked | python3 -c '
+          import json, os, sys
+          meta = json.load(sys.stdin)
+          pkgs = sys.argv[1:]
+          names = {p["id"]: p["name"] for p in meta["packages"]}
+          by_name = {p["name"]: p for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+          deps = {n["id"]: [d["pkg"] for d in n["deps"]] for n in meta["resolve"]["nodes"]}
+          def reaches(pid, target):
+              seen, todo = set(), [pid]
+              while todo:
+                  for d in deps.get(todo.pop(), []):
+                      if d not in seen:
+                          seen.add(d); todo.append(d)
+              return any(names[d] == target for d in seen)
+          out = set()
+          corpus = os.environ.get("PHOTOCRAFT_CORPUS_TESTS") == "1"
+          for name in pkgs:
+              p = by_name[name]
+              if "heif" in p["features"]:
+                  out.add(f"{name}/heif")
+              elif reaches(p["id"], "photocraft-io"):
+                  out.add("photocraft-io/heif")
+              if corpus and name in ("photocraft-io", "photocraft-engine") and "corpus" in p["features"]:
+                  out.add(f"{name}/corpus")
+          print(",".join(sorted(out)))
+          ' "$@"
+          }
+          if [ "${PHOTOCRAFT_CORPUS_TESTS:-}" = 1 ]; then
+            cargo xtask corpus --all
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            # The gate runs the GPU tests on lavapipe (scripts/ci-gpu-lavapipe.py).
+            icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)
+            [ -n "$icd" ] && export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd"
+          fi
+          failed=()
+          if [ -n "$FILTER" ]; then
+            pkg_args=()
+            for p in $PACKAGES; do pkg_args+=(-p "$p"); done
+            feats=$(features $PACKAGES)
+            cargo nextest run --profile ci --locked "${pkg_args[@]}" ${feats:+--features "$feats"} --lib --bins --tests --no-tests fail -E "$FILTER" || failed+=(test)
+          fi
+          if [ "$PANIC_HUNT" = true ]; then
+            feats=$(features photocraft-engine)
+            cargo nextest run --profile ci --locked -p photocraft-engine ${feats:+--features "$feats"} --test panic_hunt --run-ignored only -E 'binary_id(photocraft-engine::panic_hunt)' || failed+=(panic_hunt)
+          fi
+          echo
+          echo "CI summary:"
+          for f in "${failed[@]}"; do echo "  FAIL  $f: see above"; done
+          [ ${#failed[@]} -eq 0 ] || { echo "error: ci failed at \`${failed[0]}\`"; exit 1; }
+
+      - name: Test without heif
+        if: matrix.kind == 'heif'
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_STRIP: symbols
+          RAYON_NUM_THREADS: "4"
+        run: cargo nextest run -p photocraft-io --locked --profile ci
+
+      # ci.yml's web job.
+      - name: Check out craft-i18n
+        if: matrix.kind == 'web'
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        if: matrix.kind == 'web'
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - if: matrix.kind == 'web'
+        uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - if: matrix.kind == 'web'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          key: ci-retry-web
+          cache-on-failure: true
+      - if: matrix.kind == 'web'
+        uses: storytold/craft-common-actions/actions/install-trunk@main
+        with:
+          trunk-version: 0.21.14
+      - name: Build and verify browser release
+        if: matrix.kind == 'web'
+        env:
+          PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: "0"
+        run: packaging/web/package.sh
