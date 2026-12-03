@@ -242,6 +242,11 @@ fn the_canvas_shows_the_committed_stroke_part(part: usize) {
         assert!(max_diff(&before, &drawing) > 100, "{c:?}: the stroke shows while drawing");
         // …and is exactly what release leaves there: nothing extra (no stand-in shape), nothing missing.
         let d = max_diff(&drawing, &done);
+        if d > 1 {
+            let n = drawing.iter().zip(&done).filter(|(p, q)| p[..3] != q[..3]).count();
+            let (i, (p, q)) = drawing.iter().zip(&done).enumerate().max_by_key(|(_, (p, q))| (0..3).map(|k| p[k].abs_diff(q[k])).max()).unwrap();
+            eprintln!("DIAG {c:?}: {n} of {} pixels differ; worst at index {i}: drawing {p:?} done {q:?}; before there {:?}", drawing.len(), before[i]);
+        }
         assert!(d <= 1, "{c:?}: the canvas changed by {d}/255 on release");
     }
     if !gpu_seen {
