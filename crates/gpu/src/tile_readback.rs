@@ -27,7 +27,8 @@ pub const TILE: i32 = 64;
 const TILE_BYTES: u64 = 64 * 256;
 /// Tiles one staging buffer holds (4 MiB).
 pub const MAX_TILES_PER_BUFFER: usize = 256;
-/// Requests in flight at most, and idle staging buffers kept.
+/// Capped requests ([`MaskReadback::request`]) in flight at most, and idle staging buffers kept.
+/// [`MaskReadback::request_all`] is not held to this count.
 pub const MAX_IN_FLIGHT: usize = 8;
 /// Staging bytes the pool keeps, idle, and that capped requests hold with them: [`MAX_IN_FLIGHT`]
 /// full buffers. Uncapped requests ([`MaskReadback::request_all`]) can exceed it while they are out.
