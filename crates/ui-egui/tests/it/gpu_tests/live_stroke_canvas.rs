@@ -175,8 +175,9 @@ fn frames(h: &mut Harness, c: Case) -> (Pixels, Pixels, Pixels, bool) {
     let drawing = settled(h, held, canvas);
     let gpu = h.state().perf.gpu && !c.flip;
     control(h, "ui.pointer", json!({"events": [{"kind": "up", "x": last.0, "y": last.1}]}));
-    h.run_steps(3);
-    let done = canvas(h);
+    // The canvas streams its pages: a quick preview of the changed page first, the exact one on a later frame. Compare
+    // with the picture that has stopped changing, as the drawing one is.
+    let done = settled(h, |h| h.run_steps(3), canvas);
     (before, drawing, done, gpu)
 }
 
