@@ -297,7 +297,12 @@ impl Shared {
                     for (key, values, tag) in gpu.source.poll(Some(left.min(FINAL_POLL_SLICE))) {
                         live.feed_coverage(key, &values, tag);
                     }
-                    if gpu.source.in_flight() == 0 || left.is_zero() {
+                    let in_flight = gpu.source.in_flight();
+                    if in_flight == 0 || left.is_zero() {
+                        #[cfg(test)]
+                        if in_flight != 0 {
+                            eprintln!("GPU stroke: final readback deadline expired with {in_flight} requests in flight");
+                        }
                         break;
                     }
                 }
@@ -320,6 +325,8 @@ impl Shared {
             }
             let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
             if st.gpu_abort || st.closed || left.is_zero() {
+                #[cfg(test)]
+                eprintln!("GPU stroke: final work was not served (aborted: {}, closed: {}, deadline expired: {})", st.gpu_abort, st.closed, left.is_zero());
                 break false;
             }
             // Wake now and then to notice a canvas that went away.

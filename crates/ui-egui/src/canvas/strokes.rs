@@ -469,6 +469,10 @@ pub(super) struct Settled {
 impl Settled {
     /// Runs on the stroke's thread: the whole-stroke composite of the commit is the slow part.
     fn of(steps: Vec<Step>, stroke: Option<EngineStroke>) -> Self {
+        #[cfg(test)]
+        if let Some(Err(why)) = steps.iter().find(|step| step.is_err()) {
+            eprintln!("Live stroke: final step failed: {why}");
+        }
         let damage = steps.into_iter().map(Result::ok).collect::<Option<Vec<_>>>();
         let (Some(damage), Some(stroke)) = (damage, stroke) else { return Self { damage: None, commit: None, undithered: DRect::EMPTY } };
         match stroke {
@@ -590,6 +594,8 @@ impl PendingStroke {
         let Some(work) = self.finishing.take_gpu_work() else { return };
         let done = gpu.run(work, true);
         if let Err(why) = &done {
+            #[cfg(test)]
+            eprintln!("GPU stroke: final GPU work failed: {why}");
             log::warn!("GPU dabs stopped, the stroke is rendered on release: {why}");
         }
         self.finishing.gpu_served(done.is_ok());
@@ -1016,6 +1022,8 @@ pub(super) fn feed_live_stroke_waiting(app: &mut PhotocraftApp, stroke: &PaintSt
     // stroke: the stroke stops here, keeping the last step it showed, and the release renders it
     // from the points (`commit_brush_stroke`), as for a preview that failed.
     if l.gpu_lost(app.gpu.as_ref(), &app.render_path) {
+        #[cfg(test)]
+        eprintln!("GPU stroke: the document stopped drawing on the GPU");
         l.preview_failed = true;
         return;
     }
@@ -1037,6 +1045,8 @@ pub(super) fn feed_live_stroke_waiting(app: &mut PhotocraftApp, stroke: &PaintSt
     if let Some(why) = l.run_gpu_work() {
         // As a failed preview: the mask goes now, and the release renders the stroke from the
         // points, with the seed the preview used.
+        #[cfg(test)]
+        eprintln!("GPU stroke: preview work failed: {why}");
         log::warn!("GPU dabs stopped, the stroke is rendered on release: {why}");
         l.preview_failed = true;
         l.gpu = None;
@@ -1494,6 +1504,8 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &PaintStroke, coal
         (background, false)
     };
     let Some(l) = live else {
+        #[cfg(test)]
+        eprintln!("Live stroke: release has no preview to commit");
         return rendered(app, p);
     };
     // Points the live stroke hasn't rendered yet (the release frame's last moves).
@@ -1507,6 +1519,8 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &PaintStroke, coal
     // commit; the canvas waits a little for it, then goes on with the stroke shown.
     let LiveStroke { paint, doc, revision, key, damage, gpu, preview_failed, auto_erase_background, .. } = l;
     if preview_failed {
+        #[cfg(test)]
+        eprintln!("Live stroke: release is rendering again after a failed preview");
         // A GPU stroke the canvas stopped feeding (it drew the document on the CPU): the command
         // renders the whole stroke. Its mask goes with the stroke.
         drop((paint, gpu));
@@ -1540,6 +1554,16 @@ fn land_pending_stroke(app: &mut PhotocraftApp, pending: PendingStroke, settled:
     // An overlay stroke showed a masked colour layer, without the 8-bit dither the commit adds:
     // the canvas redraws its bounds from the committed document.
     let undithered = settled.undithered;
+    #[cfg(test)]
+    let offered = had_gpu && matches!(&settled.commit, Some(Ok(_)));
+    #[cfg(test)]
+    if had_gpu {
+        match &settled.commit {
+            None => eprintln!("GPU stroke: the worker produced no live commit"),
+            Some(Err(why)) => eprintln!("GPU stroke: the worker could not make a live commit: {why}"),
+            Some(Ok(_)) => {}
+        }
+    }
     if let Some(commit) = settled.commit {
         match commit {
             Ok(commit) => app.session.offer_live_commit(commit),
@@ -1548,6 +1572,17 @@ fn land_pending_stroke(app: &mut PhotocraftApp, pending: PendingStroke, settled:
     }
     let started = crate::gpu_canvas::now_ms();
     let result = run_on_stroke_document(app, doc, cmd, params, authority);
+    #[cfg(test)]
+    if offered {
+        match &result {
+            None => eprintln!("GPU stroke: the target document was gone at commit"),
+            Some(Err(why)) => eprintln!("GPU stroke: the commit command failed: {why}"),
+            Some(Ok(value)) if value.get("fromLive").and_then(serde_json::Value::as_bool) != Some(true) => {
+                eprintln!("GPU stroke: the command completed without taking the offered live commit");
+            }
+            _ => {}
+        }
+    }
     app.perf.stage.stroke_ms += crate::gpu_canvas::now_ms() - started;
     app.session.clear_live_stroke();
     let Some(Ok(r)) = result else { return (None, false) };
